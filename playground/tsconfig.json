@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "es2020", "module": "esnext", "moduleResolution": "bundler", "jsx": "react-jsx",
+    "strict": false, "noEmit": true, "skipLibCheck": true, "allowJs": false, "esModuleInterop": true,
+    "noUnusedLocals": true, "noImplicitAny": false, "baseUrl": ".",
+    "paths": { "framer": ["./src/framer-stub.tsx"], "react": ["./node_modules/@types/react"] }
+  },
+  "files": ["../framer-components/LiveVerkehr3D.tsx", "src/url-modules.d.ts"]
+}

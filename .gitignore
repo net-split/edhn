@@ -4,3 +4,5 @@ playground/dist/
 playground/shots/
 *.log
 .dev.vars
+.claude/settings.local.json
+assets/imagery/
