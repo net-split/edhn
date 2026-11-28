@@ -1,0 +1,12 @@
+# EDHN-Website (Flugsport-Club Neumünster e.V.)
+
+Die ausführliche Übergabe (HANDOVER.md) liegt nicht im öffentlichen Repo. Kurzregeln:
+- **Framer:** Projekt `LawbBHPc7J7Rgn9rVDal`, Branch `main`. Nichts veröffentlichen, keine Branches anlegen.
+- **Worker:** Cloudflare Worker `edhn-live` nur nach Rücksprache deployen.
+- **Fragen an Leon:** immer mit vorausgefüllten Antwortmöglichkeiten (Auswahlfenster). Vor ausführlichen Antworten kurz nachfragen.
+- **Sprache:** Deutsch, Du-Form, keine Gedankenstriche (—), typografische Anführungszeichen „so“, keine KI-Floskeln.
+- **Fakten:** keine erfundenen Fakten; Fehlendes als „[Angabe folgt: …]“.
+- **Design:** hell (Creme/Weiß), Himmelblau als Hauptfarbe, Wiesengrün als Akzent, keine großen dunklen Flächen.
+- **OGN-Daten:** ODbL-Quelle nennen, DDB-Privatsphäre befolgen, nichts älter als 24 h weitergeben.
+- **Code-Komponenten:** vor dem Bearbeiten die aktuelle Fassung aus Framer lesen (`api.files.read`), nicht die lokale Kopie.
+- **Prüfen:** 3D/WebGL in der Framer-Vorschau oder im lokalen Browser, nicht über Framer-Screenshots.

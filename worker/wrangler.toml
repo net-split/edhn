@@ -1,0 +1,10 @@
+name = "edhn-live"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+CENTER_LAT = "54.0787"
+CENTER_LON = "9.9405"
+ELEV_M = "22"
+RADIUS_KM = "40"
+ALLOWED_ORIGINS = "https://edhn.de,https://www.edhn.de,*.framer.app,*.framer.website,*.framercanvas.com,*.framer.com"

@@ -1,0 +1,7 @@
+{
+  "name": "edhn-ogn-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node test/parse.test.mjs", "deploy": "wrangler deploy" }
+}
