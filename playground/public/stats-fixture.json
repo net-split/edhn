@@ -1,0 +1,103 @@
+{
+  "day": "2026-11-28",
+  "updated": 1795881902,
+  "takeoffs": 14,
+  "landings": 12,
+  "airborne": 3,
+  "events": [
+    {
+      "t": 1795881722,
+      "type": "takeoff",
+      "reg": "D-1621",
+      "model": "ASK 21",
+      "category": "glider",
+      "club": true,
+      "inferred": false
+    },
+    {
+      "t": 1795881002,
+      "type": "landing",
+      "reg": null,
+      "model": null,
+      "category": "towplane",
+      "club": false,
+      "inferred": true
+    },
+    {
+      "t": 1795880402,
+      "type": "takeoff",
+      "reg": null,
+      "model": null,
+      "category": "towplane",
+      "club": false,
+      "inferred": false
+    },
+    {
+      "t": 1795879002,
+      "type": "landing",
+      "reg": null,
+      "model": null,
+      "category": "glider",
+      "club": false,
+      "inferred": false
+    }
+  ],
+  "club": [
+    {
+      "reg": "D-1621",
+      "model": "ASK 21",
+      "airborne": true,
+      "aglM": 820,
+      "lastSeen": 1795881892,
+      "flightsToday": 3
+    },
+    {
+      "reg": "D-2833",
+      "model": "LS-4",
+      "airborne": true,
+      "aglM": 1240,
+      "lastSeen": 1795881882,
+      "flightsToday": 1
+    },
+    {
+      "reg": "D-8322",
+      "model": "DG 505",
+      "airborne": true,
+      "aglM": 640,
+      "lastSeen": 1795881872,
+      "flightsToday": 2
+    },
+    {
+      "reg": "D-KSHN",
+      "model": "SF25C Turbo-Falke",
+      "airborne": true,
+      "aglM": 410,
+      "lastSeen": 1795881887,
+      "flightsToday": 2
+    },
+    {
+      "reg": "D-4196",
+      "model": "Astir CS",
+      "airborne": false,
+      "aglM": 0,
+      "lastSeen": 1795875002,
+      "flightsToday": 2
+    }
+  ],
+  "records": {
+    "maxAgl": {
+      "aglM": 1650,
+      "reg": "D-2833",
+      "model": "LS-4",
+      "t": 1795877002
+    },
+    "longestFlight": {
+      "minutes": 95,
+      "reg": null,
+      "model": null,
+      "category": "glider",
+      "t": 1795879002
+    }
+  },
+  "source": "Open Glider Network (ODbL)"
+}

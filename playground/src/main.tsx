@@ -13,6 +13,8 @@ const props: any = {
     quality: q.get("quality") || "auto",
     clouds: !q.has("noclouds"),
     imageryBase: q.has("noimg") ? "" : "/imagery/",
+    showLabels: q.get("labels") || "all",
+    clubHighlight: !q.has("noclub"),
 }
 const w = q.get("w") || "100vw"
 const h = q.get("h") || "100vh"

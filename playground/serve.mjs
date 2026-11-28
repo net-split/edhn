@@ -10,7 +10,7 @@ const types = { ".html": "text/html", ".js": "text/javascript", ".map": "applica
 const roots = [path.join(here, "public"), path.join(here, "dist"), path.join(here, "..", "assets")]
 http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://x")
-    if (u.pathname === "/traffic" || u.pathname.startsWith("/history")) {
+    if (u.pathname === "/traffic" || u.pathname === "/stats" || u.pathname.startsWith("/history")) {
         try {
             const r = await fetch(UPSTREAM + u.pathname + u.search, { headers: { Origin: "https://edhn.framer.website" } })
             res.writeHead(r.status, { "content-type": r.headers.get("content-type") || "application/json" })

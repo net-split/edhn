@@ -35,6 +35,35 @@ const IMAGERY_CREDIT = "© GeoBasis-DE/LVermGeo SH/CC BY 4.0"
 const IMAGERY_CREDIT_2 = "Sentinel-2 cloudless 2016 by EOX"
 const IMAGERY_CREDIT_2_URL = "https://s2maps.eu"
 
+// Vereinsflotte (Stand Seite /flotte, 28.11.2026, siehe docs/CONTRACT.md), Schlüssel = normalisiertes Kennzeichen
+const CLUB_FLEET: Record<string, string> = {
+    "D-EIBK": "Piper PA-28-161 Warrior",
+    "D-ELTX": "Tecnam P2008 JC MkII",
+    "D-EOJT": "Cessna C150",
+    "D-KSHN": "SF25C Turbo-Falke",
+    "D-1621": "ASK 21",
+    "D-8322": "DG 505",
+    "D-2833": "LS-4",
+    "D-9491": "ASW-17",
+    "D-8847": "Club Astir 3b",
+    "D-4196": "Astir CS",
+    "F-HGBZ": "Pipistrel Velis Electro",
+}
+const normReg = (s?: string | null) => String(s || "").toUpperCase().replace(/\s+/g, "")
+// nur für die Vorschau mit edhnDebug: fiktive Demo-Kennungen als Vereinsflugzeuge behandeln
+const DEMO_CLUB = new Set(["DEMO1", "DEMO2"])
+
+// Pisten: hdg = rechtweisender Kurs (Bezeichnung 076°/005° ist missweisend, Ortsmissweisung etwa +4°),
+// Mitte relativ zum Platzbezugspunkt in km (x = Ost, z = Süd). 08/26 am Luftbild ausgerichtet, 01/19 laut Übergabe (Graspiste im Luftbild kaum zu erkennen).
+const RUNWAYS = [
+    { a: "08", b: "26", hdg: 80, lenKm: 0.6, cx: 0.076, cz: -0.083 },
+    { a: "01", b: "19", hdg: 9, lenKm: 0.485, cx: -0.15, cz: 0 },
+]
+const WINDSOCK = { x: 0, z: 0.25 }
+const COMPASS8 = ["nördlich", "nordöstlich", "östlich", "südöstlich", "südlich", "südwestlich", "westlich", "nordwestlich"]
+const LABEL_FAR = 35
+const TOUR_KEY = "edhn3d.kamerafahrt"
+
 const COLORS = {
     glider: "#1E78DC",
     motor: "#2F7D4F",
@@ -103,6 +132,15 @@ function kindOf(category: string): Kind {
 const colorFor = (k: Kind) => (k === "glider" ? COLORS.glider : k === "motor" ? COLORS.motor : COLORS.other)
 
 const aglOf = (a: Aircraft) => a.aglM ?? Math.max(0, (a.altM ?? CENTER.elevM) - CENTER.elevM)
+// Etikett: Kennzeichen, sonst Wettbewerbskennzeichen; Segler mit beidem „D-1621 · 21“
+function labelTextOf(a: Aircraft) {
+    const reg = (a.reg || "").trim()
+    const cn = (a.cn || "").trim()
+    if (reg && cn && a.category === "glider") return reg + " · " + cn
+    return reg || cn
+}
+// Muster aus den Daten, sonst aus der Vereinsflotte
+const modelOf = (a: Aircraft) => a.model || CLUB_FLEET[normReg(a.reg)] || ""
 function isAirborne(a: Aircraft) {
     return aglOf(a) > 50 || (a.speedKmh ?? 0) > 40
 }
@@ -137,6 +175,13 @@ function siblingUrl(trafficUrl: string, name: string) {
 const fmt1 = (n: number) => n.toLocaleString("de-DE", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
 const hhmm = (ms: number) => new Date(ms).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })
+// Abstand und Richtung vom Platz, z. B. „6,2 km nordwestlich von EDHN“
+function whereFromField(x: number, z: number) {
+    const d = Math.hypot(x, z)
+    if (d < 0.5) return "am Flugplatz EDHN"
+    const b = ((Math.atan2(x, -z) / D2R) + 360) % 360
+    return fmt1(d) + " km " + COMPASS8[Math.round(b / 45) % 8] + " von EDHN"
+}
 const wrapPi = (a: number) => {
     while (a > Math.PI) a -= 2 * Math.PI
     while (a < -Math.PI) a += 2 * Math.PI
@@ -163,12 +208,13 @@ function sunPosition(date: Date, lat: number, lon: number) {
 // ---------- Demo-Simulation ----------
 function demoTraffic(tSec: number): Traffic {
     const list: Aircraft[] = []
-    const push = (id: string, category: string, x: number, z: number, agl: number, track: number, kmh: number, climb: number, turnDegS: number, cn: string | null) => {
+    // fiktive Kennungen („DEMO 1“ …), damit niemand sie für echte Kennzeichen hält
+    const push = (id: string, category: string, x: number, z: number, agl: number, track: number, kmh: number, climb: number, turnDegS: number, reg: string, cn: string | null) => {
         const ll = fromXZ(x, z)
         list.push({
             id, category, lat: ll.lat, lon: ll.lon, altM: Math.round(agl + CENTER.elevM), aglM: Math.round(agl),
             trackDeg: Math.round(((track % 360) + 360) % 360), speedKmh: Math.round(kmh), climbMs: Math.round(climb * 10) / 10,
-            turnRate: Math.round((turnDegS / ROT_TO_DEG_S) * 10) / 10, reg: null, cn, model: null, ageS: 1,
+            turnRate: Math.round((turnDegS / ROT_TO_DEG_S) * 10) / 10, reg, cn, model: null, ageS: 1,
         })
     }
     const trackOf = (dx: number, dz: number) => Math.atan2(dx, -dz) / D2R
@@ -178,10 +224,10 @@ function demoTraffic(tSec: number): Traffic {
         { cx: -2.5, cz: 11.5, w: 12, wander: 4.0 },
     ]
     const gliders = [
-        { id: "demo-g1", th: 0, kmh: 88, phase: 0.0, base: 980, amp: 380, period: 560, cn: "21" },
-        { id: "demo-g2", th: 0, kmh: 92, phase: 2.6, base: 720, amp: 300, period: 480, cn: "NM" },
-        { id: "demo-g3", th: 1, kmh: 90, phase: 1.3, base: 1150, amp: 350, period: 640, cn: "7" },
-        { id: "demo-g4", th: 2, kmh: 86, phase: 4.2, base: 860, amp: 330, period: 520, cn: "K8" },
+        { id: "demo-g1", th: 0, kmh: 88, phase: 0.0, base: 980, amp: 380, period: 560, reg: "DEMO 1", cn: "D1" },
+        { id: "demo-g2", th: 0, kmh: 92, phase: 2.6, base: 720, amp: 300, period: 480, reg: "DEMO 2", cn: "D2" },
+        { id: "demo-g3", th: 1, kmh: 90, phase: 1.3, base: 1150, amp: 350, period: 640, reg: "DEMO 3", cn: null },
+        { id: "demo-g4", th: 2, kmh: 86, phase: 4.2, base: 860, amp: 330, period: 520, reg: "DEMO 4", cn: "D4" },
     ]
     for (const g of gliders) {
         const th = thermals[g.th]
@@ -198,7 +244,7 @@ function demoTraffic(tSec: number): Traffic {
         const ov = (2 * Math.PI) / g.period
         const agl = g.base + g.amp * Math.sin(tSec * ov + g.phase)
         const climb = g.amp * ov * Math.cos(tSec * ov + g.phase) + 0.9
-        push(g.id, "glider", x, z, agl, track, g.kmh, climb, th.w, g.cn)
+        push(g.id, "glider", x, z, agl, track, g.kmh, climb, th.w, g.reg, g.cn)
     }
     {
         const P = 2200
@@ -210,11 +256,11 @@ function demoTraffic(tSec: number): Traffic {
         const kmh = ((Math.hypot(dx, dz) * 2 * Math.PI) / P) * 3600
         const agl = 950 - 220 * Math.sin(a * 2)
         const climb = -220 * 2 * Math.cos(a * 2) * ((2 * Math.PI) / P)
-        push("demo-g5", "glider", x, z, agl, trackOf(dx, dz), kmh, climb - 0.6, (2 * Math.PI) / P / D2R, "FS")
+        push("demo-g5", "glider", x, z, agl, trackOf(dx, dz), kmh, climb - 0.6, (2 * Math.PI) / P / D2R, "DEMO 5", null)
     }
     {
         // Schleppflugzeug: Linksplatzrunde Piste 26 (echter Maßstab, ca. 1,2 km breit)
-        const hdg = 256 * D2R
+        const hdg = (RUNWAYS[0].hdg + 180) * D2R
         const ux = Math.sin(hdg), uz = -Math.cos(hdg)
         const nx = Math.sin(hdg + Math.PI / 2), nz = -Math.cos(hdg + Math.PI / 2)
         const L = 1.6, W = 1.2, R = 0.42
@@ -256,8 +302,8 @@ function demoTraffic(tSec: number): Traffic {
             }
             d -= arc
         }
-        const x = pu * ux + pn * nx
-        const z = pu * uz + pn * nz
+        const x = pu * ux + pn * nx + RUNWAYS[0].cx
+        const z = pu * uz + pn * nz + RUNWAYS[0].cz
         const ddx = Math.cos(dir) * ux + Math.sin(dir) * nx
         const ddz = Math.cos(dir) * uz + Math.sin(dir) * nz
         const sTd = 0.9, sLo = 1.5
@@ -270,7 +316,7 @@ function demoTraffic(tSec: number): Traffic {
             climb = agl >= 300 ? 0 : up < down ? 4 : -3
         }
         // Kurvenrichtung im Bild: Drehung um die Hochachse; dir wächst gegen den Uhrzeigersinn -> Linkskurve negativ
-        push("demo-tow", "towplane", x, z, agl, trackOf(ddx, ddz), 130, climb, -turn * ((v / R) / D2R), null)
+        push("demo-tow", "towplane", x, z, agl, trackOf(ddx, ddz), 130, climb, -turn * ((v / R) / D2R), "DEMO 6", null)
     }
     {
         const P = 3000
@@ -282,7 +328,7 @@ function demoTraffic(tSec: number): Traffic {
         const dz = rz * Math.cos(a)
         const kmh = ((Math.hypot(dx, dz) * 2 * Math.PI) / P) * 3600
         const agl = 760 + 80 * Math.sin(tSec / 90)
-        push("demo-tmg", "powered", x, z, agl, trackOf(dx, dz), kmh, (80 / 90) * Math.cos(tSec / 90), (2 * Math.PI) / P / D2R, null)
+        push("demo-tmg", "powered", x, z, agl, trackOf(dx, dz), kmh, (80 / 90) * Math.cos(tSec / 90), (2 * Math.PI) / P / D2R, "DEMO 7", null)
     }
     return { updated: new Date(tSec * 1000).toISOString(), aircraft: list }
 }
@@ -330,6 +376,131 @@ function textSprite(text: string, opts: { size?: number; color?: string; weight?
     sp.userData.aspect = w / h
     sp.renderOrder = 10
     return sp
+}
+
+// Kennzeichen-Etikett: Verein = gefüllte Pille in Kategoriefarbe mit weißem Punkt, sonst weiß mit dunkler Schrift
+function labelSprite(text: string, club: boolean, color: string) {
+    const S = 2
+    const size = 26 * S
+    const canvas = document.createElement("canvas")
+    const ctx = canvas.getContext("2d") as CanvasRenderingContext2D
+    const font = "700 " + size + "px Inter, system-ui, sans-serif"
+    ctx.font = font
+    const tw = Math.ceil(ctx.measureText(text).width)
+    const padX = 11 * S, dot = club ? 9 * S : 0, gap = club ? 7 * S : 0
+    const h = Math.ceil(size * 1.42)
+    const w = tw + padX * 2 + dot + gap
+    const m = 7 * S
+    canvas.width = w + m * 2
+    canvas.height = h + m * 2
+    const r = h / 2
+    ctx.beginPath()
+    ctx.moveTo(m + r, m)
+    ctx.lineTo(m + w - r, m)
+    ctx.arc(m + w - r, m + r, r, -Math.PI / 2, Math.PI / 2)
+    ctx.lineTo(m + r, m + h)
+    ctx.arc(m + r, m + r, r, Math.PI / 2, (3 * Math.PI) / 2)
+    ctx.closePath()
+    ctx.shadowColor = "rgba(30,51,64,0.28)"
+    ctx.shadowBlur = 5 * S
+    ctx.shadowOffsetY = 1.5 * S
+    ctx.fillStyle = club ? color : "rgba(255,255,255,0.96)"
+    ctx.fill()
+    ctx.shadowColor = "rgba(0,0,0,0)"
+    if (club) {
+        ctx.fillStyle = "#FFFFFF"
+        ctx.beginPath()
+        ctx.arc(m + padX + dot / 2, m + h / 2, dot / 2, 0, Math.PI * 2)
+        ctx.fill()
+    }
+    ctx.font = font
+    ctx.fillStyle = club ? "#FFFFFF" : COLORS.text
+    ctx.textAlign = "left"
+    ctx.textBaseline = "middle"
+    ctx.fillText(text, m + padX + dot + gap, m + h / 2 + S)
+    const tex = new T.CanvasTexture(canvas)
+    tex.colorSpace = T.SRGBColorSpace
+    tex.anisotropy = 4
+    const sp = new T.Sprite(new T.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false }))
+    sp.userData.aspect = canvas.width / canvas.height
+    sp.userData.hFrac = h / canvas.height
+    sp.renderOrder = 11
+    return sp
+}
+
+// weicher Ring (weiß, wird über die Materialfarbe eingefärbt)
+function ringTexture() {
+    const c = document.createElement("canvas")
+    c.width = c.height = 128
+    const ctx = c.getContext("2d") as CanvasRenderingContext2D
+    const g = ctx.createRadialGradient(64, 64, 30, 64, 64, 62)
+    g.addColorStop(0, "rgba(255,255,255,0)")
+    g.addColorStop(0.55, "rgba(255,255,255,0.95)")
+    g.addColorStop(0.72, "rgba(255,255,255,0.5)")
+    g.addColorStop(1, "rgba(255,255,255,0)")
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, 128, 128)
+    const t = new T.CanvasTexture(c)
+    t.colorSpace = T.SRGBColorSpace
+    return t
+}
+
+// Pistenkennung flach auf dem Boden; Oberkante zeigt in Landerichtung
+function groundText(text: string) {
+    const c = document.createElement("canvas")
+    c.width = 256
+    c.height = 192
+    const ctx = c.getContext("2d") as CanvasRenderingContext2D
+    ctx.font = "800 150px Inter, system-ui, sans-serif"
+    ctx.textAlign = "center"
+    ctx.textBaseline = "middle"
+    ctx.lineJoin = "round"
+    ctx.lineWidth = 16
+    ctx.strokeStyle = "rgba(30,51,64,0.45)"
+    ctx.strokeText(text, 128, 102)
+    ctx.fillStyle = "#FFFFFF"
+    ctx.fillText(text, 128, 102)
+    const t = new T.CanvasTexture(c)
+    t.colorSpace = T.SRGBColorSpace
+    t.anisotropy = 8
+    const mesh = new T.Mesh(new T.PlaneGeometry(1, 0.75), new T.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false, opacity: 0 }))
+    mesh.rotation.x = -Math.PI / 2
+    mesh.renderOrder = 1
+    const g = new T.Group()
+    g.add(mesh)
+    g.userData.mesh = mesh
+    return g
+}
+
+// Windsack: Mast und rot-weiß gestreifter Kegel entlang +x (Maßstab wie die Flugzeugmodelle)
+function makeWindsock() {
+    const g = new T.Group()
+    const poleMat = new T.MeshStandardMaterial({ color: "#C9D1D6", roughness: 0.45, metalness: 0.2 })
+    const pole = new T.Mesh(new T.CylinderGeometry(0.01, 0.014, 0.6, 8), poleMat)
+    pole.position.y = 0.3
+    g.add(pole)
+    const yaw = new T.Group()
+    yaw.position.y = 0.58
+    g.add(yaw)
+    const droop = new T.Group()
+    yaw.add(droop)
+    const red = new T.MeshStandardMaterial({ color: "#E0483E", roughness: 0.6, side: T.DoubleSide })
+    const white = new T.MeshStandardMaterial({ color: "#FBFCFD", roughness: 0.6, side: T.DoubleSide })
+    const L = 0.42, r0 = 0.065, r1 = 0.032, N = 5
+    for (let i = 0; i < N; i++) {
+        const ra = r0 + ((r1 - r0) * i) / N
+        const rb = r0 + ((r1 - r0) * (i + 1)) / N
+        const geo = new T.CylinderGeometry(rb, ra, L / N, 18, 1, true)
+        geo.rotateZ(-Math.PI / 2)
+        geo.translate(((i + 0.5) * L) / N, 0, 0)
+        droop.add(new T.Mesh(geo, i % 2 === 0 ? red : white))
+    }
+    const hoop = new T.Mesh(new T.TorusGeometry(r0, 0.005, 6, 20), poleMat)
+    hoop.rotation.y = Math.PI / 2
+    droop.add(hoop)
+    g.userData.yaw = yaw
+    g.userData.droop = droop
+    return g
 }
 
 // Rumpf als Drehkörper; profile: [z, r] von der Nase (−z) zum Heck (+z)
@@ -728,6 +899,9 @@ type Track = {
     shadow: any
     halo: any
     label: any | null
+    ring: any
+    club: boolean
+    phase: number
     trail: any
     curtain: any
     trailPts: Array<{ t: number; x: number; z: number; agl: number; climb: number }>
@@ -737,6 +911,11 @@ type Track = {
     cur: { x: number; z: number; agl: number; heading: number; climb: number; v: number; w: number }
     replay?: HistoryTrack
 }
+type Row = {
+    id: string; title: string; label: string; model: string; cat: string; color: string; club: boolean
+    agl: number; climb: number; kmh: number; distKm: number; where: string; air: boolean; reg: string; cn: string
+}
+type Snap = { rows: Row[]; follow: (Row & { spark: number[] }) | null }
 type Thermal = { id: number; x: number; z: number; climb: number; top: number; last: number; born: number; members: Set<string>; mesh: any; parts: any; label: any; labelText: string; fade: number }
 
 
@@ -788,6 +967,16 @@ function buildHistory(json: any): History | null {
     return { from: new Date(from * 1000).toISOString(), to: new Date((+json.to || from) * 1000).toISOString(), tracks }
 }
 
+function Icon(p: { children: React.ReactNode }) {
+    return (
+        <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+            {p.children}
+        </svg>
+    )
+}
+const signed = (v: number) => (v >= 0 ? "+" : "−") + fmt1(Math.abs(v))
+const climbColor = (v: number) => (v >= 0.1 ? COLORS.green : v <= -0.1 ? COLORS.sky : COLORS.ink2)
+
 const escapeHtml = (v: any) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" } as any)[c])
 
 /**
@@ -805,11 +994,13 @@ export default function LiveVerkehr3D(props: {
     clouds?: boolean
     timelapse?: boolean
     imageryBase?: string
+    showLabels?: "all" | "club" | "none"
+    clubHighlight?: boolean
     style?: React.CSSProperties
 }) {
     const {
         dataUrl = DEFAULT_URL, pollSeconds = 10, heightExaggeration = 3, autoRotate = true, showDemoHint = true, maxAglM = 3000,
-        quality = "auto", clouds = true, timelapse = true, imageryBase = "", style,
+        quality = "auto", clouds = true, timelapse = true, imageryBase = "", showLabels = "all", clubHighlight = true, style,
     } = props
     const imageryBaseRef = React.useRef(imageryBase)
     imageryBaseRef.current = (imageryBase || "").trim()
@@ -824,9 +1015,35 @@ export default function LiveVerkehr3D(props: {
     const maxAgl = Number(maxAglM) > 0 ? Number(maxAglM) : 3000
     const url = resolveUrl(dataUrl)
     const historyUrl = timelapse ? siblingUrl(url, "history") : ""
-    const weatherUrl = siblingUrl(url, "weather")
-    const optsRef = React.useRef({ heightExaggeration, autoRotate, isCanvas, maxAgl })
-    optsRef.current = { heightExaggeration, autoRotate, isCanvas, maxAgl }
+    // Wetter (Wind für den Windsack, Wolken) auch in der Demo vom Standard-Worker
+    const weatherUrl = siblingUrl(url || DEFAULT_URL, "weather")
+    // Kamerafahrt: Wahl der Besucherin oder des Besuchers (localStorage) vor der Voreinstellung
+    const [tourPref, setTourPref] = React.useState<boolean | null>(null)
+    const tourOn = tourPref ?? !!autoRotate
+    const labelMode = showLabels === "club" || showLabels === "none" ? showLabels : "all"
+    const optsRef = React.useRef({ heightExaggeration, autoRotate: tourOn, isCanvas, maxAgl, showLabels: labelMode, clubHighlight: clubHighlight !== false })
+    optsRef.current = { heightExaggeration, autoRotate: tourOn, isCanvas, maxAgl, showLabels: labelMode, clubHighlight: clubHighlight !== false }
+    const [listOpen, setListOpen] = React.useState(false)
+    const [listCollapsed, setListCollapsed] = React.useState(false)
+    const [listFilter, setListFilter] = React.useState<"all" | "club">("all")
+    const uiRef = React.useRef({ listOpen: false })
+    uiRef.current.listOpen = listOpen
+    const [snap, setSnap] = React.useState<Snap | null>(null)
+    const [topView, setTopView] = React.useState(false)
+    const [fsMode, setFsMode] = React.useState<"" | "native" | "pseudo">("")
+    const [copied, setCopied] = React.useState(false)
+    const [box, setBox] = React.useState({ w: 0, h: 0 })
+    const wantFollowRef = React.useRef<{ key: string; until: number } | null | undefined>(undefined)
+    // Höhe der unteren Zeile (Legende, Quellen), damit Liste und Karte sie nicht verdecken
+    const rowRef = React.useRef<HTMLDivElement>(null)
+    const [rowH, setRowH] = React.useState(40)
+    React.useEffect(() => {
+        const el = rowRef.current
+        if (!el || typeof ResizeObserver === "undefined") return
+        const ro = new ResizeObserver(() => setRowH(Math.round(el.getBoundingClientRect().height)))
+        ro.observe(el)
+        return () => ro.disconnect()
+    }, [])
     const [lib, setLib] = React.useState<boolean>(false)
     const [libError, setLibError] = React.useState(false)
     const [mode, setMode] = React.useState<Mode>(url ? "live" : "demo")
@@ -1021,6 +1238,26 @@ export default function LiveVerkehr3D(props: {
         pin.position.y = 0.275
         scene.add(pin)
 
+        // Windsack am Platz (Ausrichtung aus /weather)
+        const sock = makeWindsock()
+        sock.position.set(WINDSOCK.x, 0, WINDSOCK.z)
+        sock.visible = false
+        scene.add(sock)
+        // Pistenkennungen an den Schwellen, nur aus der Nähe
+        const rwyMarks: any[] = []
+        for (const rw of RUNWAYS) {
+            const ux = Math.sin(rw.hdg * D2R), uz = -Math.cos(rw.hdg * D2R)
+            const inset = rw.lenKm / 2 - 0.05
+            for (const [txt, sgn] of [[rw.a, -1], [rw.b, 1]] as Array<[string, number]>) {
+                const g = groundText(txt)
+                g.position.set(rw.cx + ux * inset * sgn, 0.004, rw.cz + uz * inset * sgn)
+                g.rotation.y = -(rw.hdg + (sgn > 0 ? 180 : 0)) * D2R
+                g.visible = false
+                scene.add(g)
+                rwyMarks.push(g)
+            }
+        }
+
         // ----- Wolken -----
         const cloudTex = keep(cloudTexture())
         const cloudGroup = new T.Group()
@@ -1146,6 +1383,12 @@ export default function LiveVerkehr3D(props: {
             }
             return haloTex[hex]
         }
+        const ringTex = keep(ringTexture())
+        let clubDemo = false
+        const clubOf = (a: Aircraft) => {
+            const k = normReg(a.reg)
+            return !!CLUB_FLEET[k] || (clubDemo && DEMO_CLUB.has(k))
+        }
         const shadowGeo = keep(new T.PlaneGeometry(1, 1))
         const ex = () => (optsRef.current.heightExaggeration > 0 ? optsRef.current.heightExaggeration : 1)
         const yOf = (agl: number) => (agl / 1000) * ex() + 0.02
@@ -1160,6 +1403,10 @@ export default function LiveVerkehr3D(props: {
             halo.scale.set(2.4, 2.4, 1)
             halo.renderOrder = 6
             group.add(halo)
+            const ring = new T.Sprite(new T.SpriteMaterial({ map: ringTex, color, transparent: true, depthWrite: false, opacity: 0 }))
+            ring.renderOrder = 5
+            ring.visible = false
+            group.add(ring)
             const hit = new T.Mesh(hitGeo, hitMat)
             hit.userData.id = a.id
             group.add(hit)
@@ -1195,7 +1442,7 @@ export default function LiveVerkehr3D(props: {
             const tr: Track = {
                 id: a.id, data: a, kind, fixT: now, fx: p.x, fz: p.z, fAgl: aglOf(a),
                 trackDeg: a.trackDeg ?? 0, speed: (a.speedKmh ?? 0) / 3600, climb: a.climbMs ?? 0, turnRate: 0,
-                errX: 0, errZ: 0, errH: 0, errT: 0, group, model, hit, shadow, halo, label: null, trail, curtain, trailPts: [], lastTrailT: 0,
+                errX: 0, errZ: 0, errH: 0, errT: 0, group, model, hit, shadow, halo, label: null, ring, club: clubOf(a), phase: Math.random(), trail, curtain, trailPts: [], lastTrailT: 0,
                 fixes: [], roll: 0,
                 cur: { x: p.x, z: p.z, agl: aglOf(a), heading: (a.trackDeg ?? 0) * D2R, climb: a.climbMs ?? 0, v: 0, w: 0 },
             }
@@ -1203,8 +1450,11 @@ export default function LiveVerkehr3D(props: {
             return tr
         }
         const setLabel = (tr: Track) => {
-            const text = tr.data.reg ? (tr.data.cn ? tr.data.cn : tr.data.reg) : tr.data.cn || ""
-            if (tr.label && tr.label.userData.text === text) return
+            tr.club = clubOf(tr.data)
+            const text = labelTextOf(tr.data)
+            const hl = tr.club && optsRef.current.clubHighlight
+            const key = text + "|" + (hl ? 1 : 0) + "|" + tr.kind
+            if (tr.label && tr.label.userData.key === key) return
             if (tr.label) {
                 scene.remove(tr.label)
                 tr.label.material.map.dispose()
@@ -1212,9 +1462,10 @@ export default function LiveVerkehr3D(props: {
                 tr.label = null
             }
             if (!text) return
-            const sp = textSprite(text, { size: 30, color: "#FFFFFF", weight: 700, bg: colorFor(tr.kind) })
-            sp.userData.text = text
-            sp.center.set(0.5, -0.6)
+            const sp = labelSprite(text, hl, colorFor(tr.kind))
+            sp.userData.key = key
+            sp.center.set(0.5, -0.3)
+            sp.visible = false
             scene.add(sp)
             tr.label = sp
         }
@@ -1546,7 +1797,14 @@ export default function LiveVerkehr3D(props: {
             return hits.length ? (hits[0].object.userData.id as string) : null
         }
         const titleOf = (a: Aircraft) => a.reg || (CATEGORY_LABEL[a.category] || "Luftfahrzeug") + (a.cn ? " „" + a.cn + "“" : "")
-        const subOf = (a: Aircraft) => (a.reg ? [a.cn ? "„" + a.cn + "“" : "", a.model || CATEGORY_LABEL[a.category] || ""].filter(Boolean).join(" · ") : "")
+        const subOf = (a: Aircraft) => (a.reg ? [a.cn ? "„" + a.cn + "“" : "", modelOf(a) || CATEGORY_LABEL[a.category] || ""].filter(Boolean).join(" · ") : modelOf(a))
+        let topOn = false
+        let topPrev: { sph: any; target: any } | null = null
+        const clearTop = () => {
+            topOn = false
+            topPrev = null
+            setTopView(false)
+        }
         const followAircraft = (id: string) => {
             const tr = tracks.get(id)
             if (!tr) return
@@ -1554,20 +1812,63 @@ export default function LiveVerkehr3D(props: {
             camMode = "follow"
             tour = null
             setTouring(false)
+            if (topOn) clearTop()
             setFollow({ id, title: titleOf(tr.data), sub: subOf(tr.data) })
             const s = curSph()
             flyTo(() => tr.group.position, new T.Spherical(2.4, clamp(s.phi, 0.8, 1.3), s.theta), 2200)
+            lastSnap = 0
         }
         const unfollow = () => {
             followId = null
             if (camMode === "follow") camMode = "overview"
             setFollow(null)
+            lastSnap = 0
         }
         const goHome = () => {
             unfollow()
             stopAuto()
+            if (topOn) clearTop()
             camMode = "overview"
             flyTo(() => HOME_TARGET, homeSph(), 2400)
+            lastInteract = performance.now()
+        }
+        // Ziel für Zoom und Draufsicht: verfolgtes Flugzeug oder fester Punkt
+        const holdTarget = () => {
+            const ft = followId ? tracks.get(followId) : undefined
+            if (ft) return () => ft.group.position
+            const t = controls.target.clone()
+            return () => t
+        }
+        const zoomBy = (f: number) => {
+            lastInteract = performance.now()
+            userMoved = true
+            if (camMode === "tour") stopAuto()
+            const base = fly ? fly.toS : curSph()
+            const toT = fly ? fly.toT : holdTarget()
+            const r = clamp(base.radius * f, controls.minDistance, controls.maxDistance)
+            flyTo(toT, new T.Spherical(r, base.phi, base.theta), 650)
+        }
+        const setTop = (on: boolean) => {
+            lastInteract = performance.now()
+            userMoved = true
+            if (camMode === "tour") stopAuto()
+            const s = fly ? fly.toS : curSph()
+            if (on) {
+                topPrev = { sph: s.clone(), target: controls.target.clone() }
+                topOn = true
+                flyTo(holdTarget(), new T.Spherical(s.radius, 0.08, s.theta), 1300)
+            } else {
+                const p = topPrev
+                topOn = false
+                topPrev = null
+                const back = p ? p.sph : new T.Spherical(s.radius, 0.95, s.theta)
+                const pt = p ? p.target.clone() : null
+                flyTo(followId || !pt ? holdTarget() : () => pt, back, 1300)
+            }
+            setTopView(on)
+        }
+        const stopTour = () => {
+            if (camMode === "tour") stopAuto()
             lastInteract = performance.now()
         }
         const onMove = (e: PointerEvent) => {
@@ -1645,6 +1946,7 @@ export default function LiveVerkehr3D(props: {
             camera.updateProjectionMatrix()
             if (!userMoved && camMode === "overview") placeHome()
             setNarrow(w < 560)
+            setBox({ w, h })
             if (!running) start()
         }
         const ro = new ResizeObserver(resize)
@@ -1725,8 +2027,9 @@ export default function LiveVerkehr3D(props: {
             const a = tr.data
             const climb = tr.cur.climb
             const sub = subOf(a)
+            const badge = tr.club ? "<span style=\"display:inline-block;margin-left:6px;padding:1px 7px;border-radius:99px;background:#2F7D4F;color:#fff;font-size:10px;font-weight:700;vertical-align:2px\">Verein</span>" : ""
             const html =
-                "<div style=\"font-weight:700;font-size:14px;color:#1E3340\">" + escapeHtml(titleOf(a)) + "</div>" +
+                "<div style=\"font-weight:700;font-size:14px;color:#1E3340\">" + escapeHtml(titleOf(a)) + badge + "</div>" +
                 (sub ? "<div style=\"font-size:12px;color:#4D5D63;margin-top:1px\">" + escapeHtml(sub) + "</div>" : "") +
                 "<div style=\"font-size:12px;color:#4D5D63;margin-top:6px;line-height:1.5\">" +
                 Math.round(tr.cur.agl) + " m über Grund<br/>" +
@@ -1775,6 +2078,79 @@ export default function LiveVerkehr3D(props: {
             }
             for (let i = ambient; i < amb.length; i++) amb[i].want = 0
             for (const c of cloudList) c.base = baseKm
+        }
+
+        // ----- Liste und Infokarte: höchstens zweimal pro Sekunde an React -----
+        let lastSnap = 0
+        let snapKey = ""
+        if (wantFollowRef.current === undefined) {
+            let key = ""
+            try {
+                const q = new URLSearchParams(location.search)
+                key = normReg(q.get("folge") || q.get("follow") || "")
+            } catch (e) {}
+            wantFollowRef.current = key ? { key, until: 0 } : null
+            if (key) {
+                try { wrap.scrollIntoView({ block: "center" }) } catch (e) {}
+            }
+        }
+        const rowOf = (tr: Track): Row => {
+            const a = tr.data
+            const kmh = Math.round(tr.speed * 3600)
+            return {
+                id: tr.id, title: titleOf(a), label: labelTextOf(a) || CATEGORY_LABEL[a.category] || "Luftfahrzeug", model: modelOf(a),
+                cat: CATEGORY_LABEL[a.category] || "Luftfahrzeug", color: colorFor(tr.kind), club: tr.club,
+                agl: Math.round(tr.cur.agl), climb: Math.round(tr.cur.climb * 10) / 10, kmh,
+                distKm: Math.round(Math.hypot(tr.cur.x, tr.cur.z) * 10) / 10, where: whereFromField(tr.cur.x, tr.cur.z),
+                air: tr.cur.agl > 50 || kmh > 40, reg: a.reg || "", cn: a.cn || "",
+            }
+        }
+        const pushSnap = () => {
+            // Wunsch aus der Adresse (?folge=…): bis zu 60 s lang suchen, Kennzeichen vor Wettbewerbskennzeichen
+            const wf = wantFollowRef.current
+            if (wf) {
+                if (wf.until === 0 && tracks.size > 0) wf.until = Date.now() + 60000
+                if (wf.until !== 0 && Date.now() > wf.until) wantFollowRef.current = null
+                else {
+                    const vis = Array.from(tracks.values()).filter((t) => t.group.visible)
+                    const hit = vis.find((t) => normReg(t.data.reg) === wf.key) || vis.find((t) => normReg(t.data.cn) === wf.key)
+                    if (hit) {
+                        wantFollowRef.current = null
+                        followAircraft(hit.id)
+                    }
+                }
+            }
+            for (const tr of tracks.values()) setLabel(tr)
+            const ui = uiRef.current
+            if (!ui.listOpen && !followId) {
+                if (snapKey) {
+                    snapKey = ""
+                    setSnap(null)
+                }
+                return
+            }
+            const rows: Row[] = []
+            if (ui.listOpen) {
+                for (const tr of tracks.values()) if (tr.group.visible) rows.push(rowOf(tr))
+                const hl = optsRef.current.clubHighlight
+                rows.sort((a, b) => (hl ? (b.club ? 1 : 0) - (a.club ? 1 : 0) : 0) || a.distKm - b.distKm)
+            }
+            let f: Snap["follow"] = null
+            const ft = followId ? tracks.get(followId) : undefined
+            if (ft) {
+                const pts = ft.trailPts
+                const tEnd = pts.length ? pts[pts.length - 1].t : 0
+                const recent = pts.filter((q) => tEnd - q.t <= 300)
+                const step = Math.max(1, Math.ceil(recent.length / 60))
+                const spark: number[] = []
+                for (let i = 0; i < recent.length; i += step) spark.push(Math.round(recent[i].agl))
+                spark.push(Math.round(ft.cur.agl))
+                f = { ...rowOf(ft), spark }
+            }
+            const key = JSON.stringify([rows, f])
+            if (key === snapKey) return
+            snapKey = key
+            setSnap({ rows, follow: f })
         }
 
         const frame = () => {
@@ -1854,8 +2230,10 @@ export default function LiveVerkehr3D(props: {
                 }
             }
             if (camMode === "tour" && tour && !fly && now - tour.t0 > 13000) nextTourShot()
-            if (camMode === "overview" && !fly && o.autoRotate && !o.isCanvas && !reducedMotion && !rp?.on && now - lastInteract > 25000 && tracks.size > 0) startTour()
+            if (camMode === "overview" && !fly && !topOn && o.autoRotate && !o.isCanvas && !reducedMotion && !rp?.on && now - lastInteract > 25000 && tracks.size > 0) startTour()
+            if (camMode === "tour" && !o.autoRotate) stopTour()
             controls.autoRotate = o.autoRotate && !o.isCanvas && !reducedMotion && !fly && camMode !== "follow"
+            controls.minPolarAngle = topOn || fly ? 0.06 : 0.12
             controls.autoRotateSpeed = camMode === "tour" ? 0.9 : 0.3
             controls.update(dt)
             groundU.camPos.value.copy(camera.position)
@@ -1872,6 +2250,29 @@ export default function LiveVerkehr3D(props: {
                 sp.scale.set(s * (sp.userData.aspect || 1) * 0.6, s * 0.6, 1)
             }
             pin.scale.set(clamp(camDist * 0.02, 0.1, 2), 1, clamp(camDist * 0.02, 0.1, 2))
+            // Windsack nach Wind ausrichten; schlaff bei wenig Wind
+            const wx = weatherRef.current
+            const hasWind = !!wx && typeof wx.windDirDeg === "number" && typeof wx.windMs === "number"
+            sock.visible = hasWind && camDist < 60
+            if (sock.visible) {
+                const ms = Math.max(0, wx!.windMs as number)
+                const toward = ((wx!.windDirDeg as number) + 180) * D2R
+                const tS = now / 1000
+                sock.scale.setScalar(modelScale * 0.9)
+                sock.userData.yaw.rotation.y = Math.PI / 2 - toward + Math.sin(tS * 2.3) * 0.05 * clamp(ms / 4, 0.3, 1.5)
+                const droopDeg = ms < 2 ? 72 - 20 * ms : Math.max(0, 32 - (ms - 2) * 8)
+                sock.userData.droop.rotation.z = -droopDeg * D2R + Math.sin(tS * 3.1) * 0.03
+            }
+            // Pistenkennungen nur nah am Platz
+            const rwyOp = clamp((8 - camDist) / 1.5, 0, 1)
+            const rwyNear = Math.hypot(controls.target.x, controls.target.z) < 6
+            const rwyS = clamp(camDist * 0.034, 0.05, 0.2)
+            for (const g of rwyMarks) {
+                g.visible = rwyOp > 0.01 && rwyNear
+                g.scale.set(rwyS, 1, rwyS)
+                g.userData.mesh.material.opacity = rwyOp * 0.95
+            }
+            const pxToWorld = (2 * Math.tan((camera.fov * D2R) / 2)) / Math.max(1, height)
 
             const tSec = now / 1000
             const sunH = Math.hypot(sunInfo.dir.x, sunInfo.dir.z)
@@ -1914,12 +2315,36 @@ export default function LiveVerkehr3D(props: {
                 tr.shadow.position.set(sx, 0.012, sz)
                 tr.shadow.scale.set(ss, ss, 1)
                 tr.shadow.material.opacity = clamp(1 - agl / 2500, 0.15, 0.9) * clamp((sunInfo.alt / D2R + 2) / 8, 0.25, 1)
+                const hl = tr.club && o.clubHighlight
+                // pulsierender Ring unter Vereinsflugzeugen
+                if (hl && inside) {
+                    const ph = (tSec * 0.55 + tr.phase) % 1
+                    const rs = 1.1 + 2.3 * ph
+                    tr.ring.visible = true
+                    tr.ring.scale.set(rs, rs, 1)
+                    tr.ring.material.opacity = 0.6 * (1 - ph) * (1 - ph * 0.3)
+                } else tr.ring.visible = false
                 if (tr.label) {
-                    tr.label.position.set(x, y + modelScale * MODEL_SIZE[tr.kind] * 0.22, z)
                     const d = camera.position.distanceTo(tr.group.position)
-                    const s = clamp(d * 0.02, 0.05, 2.2)
-                    tr.label.scale.set(s * tr.label.userData.aspect * 0.55, s * 0.55, 1)
-                    tr.label.visible = inside && (d < 22 || followId === tr.id)
+                    const isF = followId === tr.id
+                    let show = inside && o.showLabels !== "none" && (o.showLabels === "all" || tr.club)
+                    let op = 1
+                    if (show && !hl && !isF) {
+                        op = clamp((LABEL_FAR + 3 - d) / 6, 0, 1)
+                        show = op > 0.02
+                    }
+                    tr.label.visible = show
+                    if (show) {
+                        // fast konstante Bildschirmgröße, mit Abstand etwas kleiner
+                        const px = (hl ? 20 : 18) * (1 - 0.2 * clamp(d / LABEL_FAR, 0, 1))
+                        const hw = (d * pxToWorld * px) / tr.label.userData.hFrac
+                        tr.label.scale.set(hw * tr.label.userData.aspect, hw, 1)
+                        // über dem Modell: Abstand in Pixeln nach dessen Bildgröße
+                        const halfPx = (modelScale * MODEL_SIZE[tr.kind] * 0.5) / Math.max(1e-6, d * pxToWorld)
+                        tr.label.center.y = -clamp(halfPx * 0.55 + 4, 4, 90) / (px / tr.label.userData.hFrac)
+                        tr.label.position.set(x, y, z)
+                        tr.label.material.opacity = op
+                    }
                 }
                 // Spur
                 if (!tr.replay) {
@@ -2045,6 +2470,10 @@ export default function LiveVerkehr3D(props: {
 
             renderer.render(scene, camera)
             updateTip()
+            if (now - lastSnap > 500) {
+                lastSnap = now
+                pushSnap()
+            }
             const animating = visible && !document.hidden
             if (animating) raf = requestAnimationFrame(frame)
             else running = false
@@ -2063,7 +2492,8 @@ export default function LiveVerkehr3D(props: {
         start()
 
         const engine: any = {
-            ingest, start, goHome, followAircraft, startTour,
+            ingest, start, goHome, followAircraft, startTour, zoomBy, setTop, stopTour,
+            pushSnap: () => { lastSnap = 0; start() },
             flyToThermal: (id: number) => {
                 const th = thermals.find((h) => h.id === id)
                 if (!th) return
@@ -2093,7 +2523,15 @@ export default function LiveVerkehr3D(props: {
             }),
         }
         engineRef.current = engine
-        if (typeof location !== "undefined" && /edhnDebug/.test(location.search)) (window as any).__edhn = engine
+        if (typeof location !== "undefined" && /edhnDebug/.test(location.search)) {
+            // nur zum Testen: Demo-Kennungen „DEMO 1“ und „DEMO 2“ als Vereinsflugzeuge, Wetter vorgeben
+            engine.setClubDemo = (on: boolean) => {
+                clubDemo = !!on
+                lastSnap = 0
+            }
+            engine.setWeather = (w: Weather | null) => setWeather(w)
+            ;(window as any).__edhn = engine
+        }
 
         return () => {
             disposed = true
@@ -2224,7 +2662,7 @@ export default function LiveVerkehr3D(props: {
     }, [historyUrl, isStatic])
 
     React.useEffect(() => {
-        if (isStatic || !weatherUrl || !cloudsOn) return
+        if (isStatic || !weatherUrl) return
         let cancelled = false
         const load = async () => {
             try {
@@ -2237,7 +2675,7 @@ export default function LiveVerkehr3D(props: {
         load()
         const iv = window.setInterval(load, 15 * 60 * 1000)
         return () => { cancelled = true; window.clearInterval(iv) }
-    }, [weatherUrl, isStatic, cloudsOn])
+    }, [weatherUrl, isStatic])
 
     const startReplay = React.useCallback(() => {
         if (!session) return
@@ -2259,6 +2697,120 @@ export default function LiveVerkehr3D(props: {
         }, 2500)
         return () => window.clearTimeout(id)
     }, [session, mode, count, replay, startReplay])
+
+    // ---------- Bedienelemente ----------
+    React.useEffect(() => {
+        try {
+            const v = window.localStorage.getItem(TOUR_KEY)
+            if (v === "1" || v === "0") setTourPref(v === "1")
+        } catch (e) {}
+    }, [])
+    const toggleTour = () => {
+        const next = !tourOn
+        setTourPref(next)
+        try {
+            window.localStorage.setItem(TOUR_KEY, next ? "1" : "0")
+        } catch (e) {}
+        if (!next) engineRef.current?.stopTour()
+    }
+    React.useEffect(() => {
+        engineRef.current?.pushSnap()
+    }, [listOpen, listCollapsed])
+
+    // Vollbild: Fullscreen-API, sonst (iOS Safari) Ersatz mit position: fixed
+    React.useEffect(() => {
+        const d: any = document
+        const onChange = () => {
+            const el = d.fullscreenElement || d.webkitFullscreenElement
+            setFsMode((m) => (el && el === wrapRef.current ? "native" : m === "native" ? "" : m))
+        }
+        document.addEventListener("fullscreenchange", onChange)
+        document.addEventListener("webkitfullscreenchange", onChange)
+        return () => {
+            document.removeEventListener("fullscreenchange", onChange)
+            document.removeEventListener("webkitfullscreenchange", onChange)
+        }
+    }, [])
+    React.useEffect(() => {
+        if (fsMode !== "pseudo") return
+        const body = document.body
+        const prev = body.style.overflow
+        body.style.overflow = "hidden"
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape") {
+                e.stopImmediatePropagation()
+                setFsMode("")
+            }
+        }
+        window.addEventListener("keydown", onKey, true)
+        return () => {
+            body.style.overflow = prev
+            window.removeEventListener("keydown", onKey, true)
+        }
+    }, [fsMode])
+    const toggleFullscreen = () => {
+        const el: any = wrapRef.current
+        if (!el) return
+        const d: any = document
+        if (d.fullscreenElement || d.webkitFullscreenElement) {
+            const exit = d.exitFullscreen || d.webkitExitFullscreen
+            if (exit) exit.call(d)
+            return
+        }
+        if (fsMode === "pseudo") {
+            setFsMode("")
+            return
+        }
+        const req = el.requestFullscreen || el.webkitRequestFullscreen
+        if (req && (d.fullscreenEnabled || d.webkitFullscreenEnabled)) {
+            try {
+                const p = req.call(el)
+                if (p && typeof p.catch === "function") p.catch(() => setFsMode("pseudo"))
+            } catch (e) {
+                setFsMode("pseudo")
+            }
+        } else setFsMode("pseudo")
+    }
+
+    // Link zum Verfolgen kopieren (?folge=Kennzeichen)
+    const copyTimer = React.useRef(0)
+    React.useEffect(() => () => window.clearTimeout(copyTimer.current), [])
+    const copyFollowLink = (key: string) => {
+        let link = ""
+        try {
+            const u = new URL(window.location.href)
+            u.searchParams.delete("follow")
+            u.searchParams.set("folge", key)
+            link = u.toString()
+        } catch (e) {
+            return
+        }
+        const done = () => {
+            setCopied(true)
+            window.clearTimeout(copyTimer.current)
+            copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
+        }
+        const fallback = () => {
+            try {
+                const ta = document.createElement("textarea")
+                ta.value = link
+                ta.setAttribute("readonly", "")
+                ta.style.position = "fixed"
+                ta.style.opacity = "0"
+                document.body.appendChild(ta)
+                ta.select()
+                const ok = document.execCommand("copy")
+                document.body.removeChild(ta)
+                if (ok) done()
+            } catch (e) {}
+        }
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link).then(done, fallback)
+            else fallback()
+        } catch (e) {
+            fallback()
+        }
+    }
 
     const font = "Inter, system-ui, -apple-system, sans-serif"
     const display = "Archivo, Inter, system-ui, sans-serif"
@@ -2284,6 +2836,204 @@ export default function LiveVerkehr3D(props: {
     }
     const credit = hasImagery ? IMAGERY_CREDIT : ""
     const empty = !inReplay && mode === "live" && count === 0
+    const ready = lib && webgl && !libError && !isStatic
+    const edge = narrow ? 12 : 18
+    const CLUSTER_W = 46
+    const CLUSTER_H = 7 * 40 + 6 + 7 + 3 * 5
+    const fsActive = fsMode !== ""
+    const wind = weather && typeof weather.windDirDeg === "number" && typeof weather.windMs === "number" ? weather : null
+    const fi = follow && snap?.follow && snap.follow.id === follow.id ? snap.follow : null
+    const allRows = snap?.rows || []
+    const rows = listFilter === "club" ? allRows.filter((r) => r.club) : allRows
+    // Platz für die untere Zeile (Legende und Quellen) und die Zeitraffer-Leiste
+    const bottomReserve = edge + rowH + 10 + (inReplay ? 58 : 0)
+    // Liste als Blatt unten auf Handys und schmalen Ansichten, sonst als Seitenleiste rechts
+    const sheet = narrow || (box.w > 0 && box.w < 900)
+    const roomy = box.h >= (narrow ? 600 : 540)
+    // unter der Bedienleiste ist genug Platz? Sonst steht das Blatt links neben ihr
+    const underCluster = box.h - (edge + CLUSTER_H + 10) - bottomReserve
+    const sheetBeside = underCluster < Math.min(box.h * 0.45, 260)
+    // Infokarte (ca. 210 px, mit Höhenprofil ca. 275 px) passt nicht unter die Knöpfe: daneben stellen
+    const cardBeside = narrow && box.h - bottomReserve - (box.h >= 600 ? 275 : 210) < edge + CLUSTER_H + 8
+    const sheetMax = Math.max(150, sheetBeside ? Math.min(box.h * 0.45, box.h - edge - bottomReserve) : Math.min(box.h * 0.45, underCluster))
+    const ctl = (active: boolean): React.CSSProperties => ({
+        width: 40, height: 40, border: "none", borderRadius: 11, padding: 0, cursor: "pointer",
+        background: active ? "#EAF3FD" : "transparent", color: active ? COLORS.sky : COLORS.text,
+        display: "flex", alignItems: "center", justifyContent: "center",
+    })
+    const sep = <div style={{ height: 1, background: "rgba(30,51,64,0.09)", margin: "2px 8px" }} />
+    const badge = (
+        <span style={{ display: "inline-block", padding: "1px 7px", borderRadius: 99, background: COLORS.green, color: "#FFFFFF", fontSize: 10, fontWeight: 700, lineHeight: "16px", flex: "none" }}>Verein</span>
+    )
+
+    const listBody = (
+        <>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 10px 8px 14px" }}>
+                <button
+                    onClick={() => setListCollapsed((c) => !c)}
+                    aria-expanded={!listCollapsed}
+                    style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 8, border: "none", background: "none", padding: "4px 0", cursor: "pointer", font: "inherit", color: COLORS.text, textAlign: "left" }}
+                >
+                    <span style={{ fontWeight: 700, fontSize: 14 }}>Flugzeuge</span>
+                    <span style={{ fontSize: 12, color: COLORS.ink2, fontVariantNumeric: "tabular-nums" }}>{snap ? allRows.length : ""}</span>
+                    <span style={{ marginLeft: "auto", display: "flex", color: COLORS.ink2, transform: listCollapsed ? "rotate(180deg)" : "none", transition: "transform .2s" }}>
+                        <Icon><path d="M6 15l6-6 6 6" /></Icon>
+                    </span>
+                </button>
+                <button onClick={() => setListOpen(false)} aria-label="Liste schließen" title="Liste schließen" style={{ ...ctl(false), width: 32, height: 32 }}>
+                    <Icon><path d="M6 6l12 12M18 6L6 18" /></Icon>
+                </button>
+            </div>
+            {!listCollapsed && (
+                <>
+                    <div style={{ display: "flex", gap: 6, padding: "0 14px 8px" }}>
+                        {([["all", "Alle"], ["club", "Nur Verein"]] as Array<["all" | "club", string]>).map(([k, l]) => (
+                            <button
+                                key={k}
+                                onClick={() => setListFilter(k)}
+                                aria-pressed={listFilter === k}
+                                style={{
+                                    border: "none", borderRadius: 99, padding: "6px 12px", minHeight: 32, cursor: "pointer", font: "600 12px " + font,
+                                    background: listFilter === k ? COLORS.sky : "#EEF3F6", color: listFilter === k ? "#FFFFFF" : COLORS.text,
+                                }}
+                            >
+                                {l}
+                            </button>
+                        ))}
+                    </div>
+                    <div style={{ overflowY: "auto", padding: "0 6px 8px", minHeight: 0, flex: 1, WebkitOverflowScrolling: "touch" } as React.CSSProperties}>
+                        {rows.length === 0 ? (
+                            <div style={{ padding: "14px 10px 10px", color: COLORS.ink2, fontSize: 13, textAlign: "center" }}>
+                                {listFilter === "club" && allRows.length ? "Gerade kein Vereinsflugzeug in der Luft" : "Gerade niemand in der Luft"}
+                            </div>
+                        ) : (
+                            rows.map((r) => {
+                                const sel = follow?.id === r.id
+                                const sub = r.model || (r.label !== r.cat ? r.cat : "")
+                                return (
+                                    <button
+                                        key={r.id}
+                                        onClick={() => {
+                                            if (sel) engineRef.current?.goHome()
+                                            else {
+                                                engineRef.current?.followAircraft(r.id)
+                                                if (sheet) setListOpen(false)
+                                            }
+                                        }}
+                                        aria-pressed={sel}
+                                        title={sel ? "Verfolgen beenden" : "Verfolgen"}
+                                        style={{
+                                            width: "100%", display: "flex", alignItems: "center", gap: 10, padding: "8px 8px", minHeight: 44, boxSizing: "border-box",
+                                            border: "none", borderRadius: 10, cursor: "pointer", font: "inherit", color: COLORS.text, textAlign: "left",
+                                            background: sel ? "#EAF3FD" : "transparent", boxShadow: sel ? "inset 3px 0 0 " + COLORS.sky : "none",
+                                        }}
+                                    >
+                                        <span style={{ width: 9, height: 9, borderRadius: 99, background: r.color, flex: "none" }} />
+                                        <span style={{ flex: 1, minWidth: 0 }}>
+                                            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                                <span style={{ fontWeight: 700, fontSize: 13.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.label}</span>
+                                                {r.club && badge}
+                                            </span>
+                                            {sub && <span style={{ display: "block", fontSize: 12, color: COLORS.ink2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{sub}</span>}
+                                        </span>
+                                        <span style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", flex: "none", lineHeight: 1.35 }}>
+                                            <span style={{ display: "block", fontSize: 13, fontWeight: 700 }}>{r.air ? r.agl.toLocaleString("de-DE") + " m" : "am Boden"}</span>
+                                            <span style={{ display: "block", fontSize: 12, color: COLORS.ink2 }}>
+                                                {r.air && <span style={{ color: climbColor(r.climb), fontWeight: 600 }}>{signed(r.climb) + " m/s"}</span>}
+                                                {r.air ? " · " : ""}
+                                                {fmt1(r.distKm) + " km"}
+                                            </span>
+                                        </span>
+                                    </button>
+                                )
+                            })
+                        )}
+                    </div>
+                </>
+            )}
+        </>
+    )
+
+    // Infokarte zum verfolgten Flugzeug
+    let card: React.ReactNode = null
+    if (follow) {
+        const subLine = fi ? (fi.reg ? [fi.cn ? "„" + fi.cn + "“" : "", fi.model || fi.cat].filter(Boolean).join(" · ") : fi.model) : follow.sub
+        const linkKey = fi ? fi.reg || fi.cn : ""
+        let spark: React.ReactNode = null
+        if (fi && roomy && fi.spark.length >= 3) {
+            const v = fi.spark
+            let lo = Math.min(...v), hi = Math.max(...v)
+            if (hi - lo < 40) {
+                const m = (hi + lo) / 2
+                lo = m - 20
+                hi = m + 20
+            }
+            const pts = v.map((a, i) => [(i / (v.length - 1)) * 100, 28 - ((a - lo) / (hi - lo)) * 24 - 2])
+            const d = "M" + pts.map((q) => q[0].toFixed(1) + "," + q[1].toFixed(1)).join("L")
+            const last = pts[pts.length - 1]
+            spark = (
+                <div style={{ marginTop: 10 }}>
+                    <svg viewBox="0 0 100 30" preserveAspectRatio="none" width="100%" height={narrow ? 30 : 36} style={{ display: "block", overflow: "visible" }} aria-hidden="true">
+                        <path d={d + "L100,30L0,30Z"} fill="rgba(30,120,220,0.10)" stroke="none" />
+                        <path d={d} fill="none" stroke={COLORS.sky} strokeWidth={1.8} vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+                        <circle cx={last[0]} cy={last[1]} r={2.2} fill={COLORS.sky} vectorEffect="non-scaling-stroke" />
+                    </svg>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: COLORS.ink2, marginTop: 3 }}>
+                        <span>Höhe, letzte 5 Minuten</span>
+                        <span style={{ fontVariantNumeric: "tabular-nums" }}>{Math.round(Math.min(...v)) + " bis " + Math.round(Math.max(...v)) + " m"}</span>
+                    </div>
+                </div>
+            )
+        }
+        const pct = fi ? clamp(Math.abs(fi.climb) / 5, 0, 1) * 50 : 0
+        card = (
+            <div role="region" aria-label="Verfolgtes Flugzeug" style={{ ...pill, pointerEvents: "auto", padding: narrow ? "12px 14px" : "14px 16px", width: narrow ? "100%" : 286, boxSizing: "border-box" }}>
+                <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: COLORS.sky }}>Du folgst</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 2 }}>
+                    <span style={{ fontFamily: display, fontWeight: 700, fontSize: 18, lineHeight: 1.2, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{fi ? fi.title : follow.title}</span>
+                    {fi?.club && badge}
+                </div>
+                {subLine && <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 1 }}>{subLine}</div>}
+                {fi && (
+                    <>
+                        <div style={{ display: "flex", alignItems: "baseline", gap: 6, marginTop: narrow ? 8 : 10 }}>
+                            <span style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 28 : 32, lineHeight: 1, fontVariantNumeric: "tabular-nums" }}>{fi.agl.toLocaleString("de-DE") + " m"}</span>
+                            <span style={{ fontSize: 12, color: COLORS.ink2 }}>über Grund</span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 8 }}>
+                            <span style={{ fontSize: 13, whiteSpace: "nowrap" }}>
+                                <b style={{ color: climbColor(fi.climb), fontVariantNumeric: "tabular-nums" }}>{signed(fi.climb) + " m/s"}</b>
+                                <span style={{ color: COLORS.ink2 }}>{fi.climb >= 0 ? " Steigen" : " Sinken"}</span>
+                            </span>
+                            <div aria-hidden="true" title="Variometer −5 bis +5 m/s" style={{ position: "relative", flex: 1, height: 6, borderRadius: 6, background: "#E6ECEF" }}>
+                                <div style={{ position: "absolute", top: 0, bottom: 0, left: fi.climb >= 0 ? "50%" : 50 - pct + "%", width: pct + "%", background: climbColor(fi.climb), borderRadius: 6, transition: "left .45s, width .45s" }} />
+                                <div style={{ position: "absolute", left: "50%", top: -3, bottom: -3, width: 2, marginLeft: -1, borderRadius: 2, background: "rgba(30,51,64,0.4)" }} />
+                            </div>
+                        </div>
+                        <div style={{ fontSize: 12.5, color: COLORS.ink2, marginTop: 6, lineHeight: 1.4 }}>
+                            <span style={{ fontVariantNumeric: "tabular-nums" }}>{fi.kmh + " km/h"}</span>
+                            {" · " + fi.where}
+                        </div>
+                        {spark}
+                    </>
+                )}
+                <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                    <button style={{ ...btn, boxShadow: "none", background: "#EEF3F6", minHeight: 40 }} onClick={() => engineRef.current?.goHome()}>
+                        Übersicht
+                    </button>
+                    {linkKey && (
+                        <button
+                            style={{ ...btn, boxShadow: "none", minHeight: 40, background: copied ? "#E8F4EC" : "#EAF3FD", color: copied ? COLORS.green : COLORS.sky }}
+                            onClick={() => copyFollowLink(linkKey)}
+                            aria-live="polite"
+                        >
+                            {copied ? "Kopiert" : "Link kopieren"}
+                        </button>
+                    )}
+                </div>
+            </div>
+        )
+    }
 
     return (
         <div
@@ -2298,6 +3048,7 @@ export default function LiveVerkehr3D(props: {
                 color: COLORS.text,
                 background: "linear-gradient(180deg, #CFE3F6 0%, #E4EFF8 38%, #F1F4F0 70%, #F6F5EF 100%)",
                 ...style,
+                ...(fsMode === "pseudo" ? { position: "fixed", inset: 0, width: "auto", height: "auto", zIndex: 2147483000, borderRadius: 0 } : null),
             }}
         >
             <style>{"@keyframes edhnPulse{0%{box-shadow:0 0 0 0 rgba(47,125,79,.45)}70%{box-shadow:0 0 0 9px rgba(47,125,79,0)}100%{box-shadow:0 0 0 0 rgba(47,125,79,0)}}@keyframes edhnSpin{to{transform:rotate(360deg)}}"}</style>
@@ -2317,33 +3068,47 @@ export default function LiveVerkehr3D(props: {
                 ref={tipRef}
                 style={{ ...pill, position: "absolute", left: 0, top: 0, padding: "10px 12px", minWidth: 150, pointerEvents: "none", opacity: 0, transition: "opacity .15s", fontFamily: font, zIndex: 3 }}
             />
-            <div style={{ position: "absolute", left: narrow ? 12 : 18, top: narrow ? 12 : 18, display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start", zIndex: 2, maxWidth: "calc(100% - 24px)" }}>
-                {!inReplay ? (
-                    <div style={{ ...pill, padding: narrow ? "10px 12px" : "12px 16px", display: "flex", alignItems: "center", gap: 12 }}>
-                        <span style={{ width: 10, height: 10, borderRadius: 99, background: "#2F7D4F", flex: "none", animation: "edhnPulse 2s infinite" }} />
-                        <div>
-                            <div style={{ fontSize: narrow ? 14 : 15, fontWeight: 600, lineHeight: 1.25 }}>
-                                Jetzt in der Luft: <span style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 18 : 20 }}>{count === null ? "–" : count}</span>
-                            </div>
-                            {highCount > 0 && (
-                                <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>
-                                    {"+" + highCount + " in großer Höhe (über " + maxAgl.toLocaleString("de-DE") + " m, nicht gezeigt)"}
+            <div style={{ position: "absolute", left: edge, top: edge, display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start", zIndex: 2, maxWidth: "calc(100% - " + (edge * 2 + CLUSTER_W + 10) + "px)" }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                    {!inReplay ? (
+                        <div style={{ ...pill, padding: narrow ? "10px 12px" : "12px 16px", display: "flex", alignItems: "center", gap: 12 }}>
+                            <span style={{ width: 10, height: 10, borderRadius: 99, background: "#2F7D4F", flex: "none", animation: "edhnPulse 2s infinite" }} />
+                            <div>
+                                <div style={{ fontSize: narrow ? 14 : 15, fontWeight: 600, lineHeight: 1.25 }}>
+                                    Jetzt in der Luft: <span style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 18 : 20 }}>{count === null ? "–" : count}</span>
                                 </div>
-                            )}
-                            <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>{updated ? "Aktualisiert " + updated + " Uhr" : "Wird geladen …"}</div>
-                        </div>
-                    </div>
-                ) : (
-                    <div style={{ ...pill, padding: narrow ? "10px 12px" : "12px 16px", display: "flex", alignItems: "center", gap: 12, background: "rgba(234,243,253,0.95)" }}>
-                        <div>
-                            <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: COLORS.sky }}>Zeitraffer</div>
-                            <div style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 20 : 24, lineHeight: 1.15, fontVariantNumeric: "tabular-nums" }}>{hhmm(replayClock)} Uhr</div>
-                            <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>
-                                {hhmm(replay!.from) + " bis " + hhmm(replay!.to) + " Uhr, " + replay!.speed + "-fach"}
+                                {highCount > 0 && (
+                                    <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>
+                                        {"+" + highCount + " in großer Höhe (über " + maxAgl.toLocaleString("de-DE") + " m, nicht gezeigt)"}
+                                    </div>
+                                )}
+                                <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>{updated ? "Aktualisiert " + updated + " Uhr" : "Wird geladen …"}</div>
                             </div>
                         </div>
-                    </div>
-                )}
+                    ) : (
+                        <div style={{ ...pill, padding: narrow ? "10px 12px" : "12px 16px", display: "flex", alignItems: "center", gap: 12, background: "rgba(234,243,253,0.95)" }}>
+                            <div>
+                                <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: COLORS.sky }}>Zeitraffer</div>
+                                <div style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 20 : 24, lineHeight: 1.15, fontVariantNumeric: "tabular-nums" }}>{hhmm(replayClock)} Uhr</div>
+                                <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>
+                                    {hhmm(replay!.from) + " bis " + hhmm(replay!.to) + " Uhr, " + replay!.speed + "-fach"}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                    {wind && !inReplay && (
+                        <div style={{ ...pill, padding: "8px 11px", display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap" }} title="Wind am Platz (Open-Meteo)">
+                            <span aria-hidden="true" style={{ display: "flex", color: COLORS.sky, transform: "rotate(" + Math.round((wind.windDirDeg as number) + 180) + "deg)" }}>
+                                <svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M12 20V4M6 10l6-6 6 6" />
+                                </svg>
+                            </span>
+                            {(wind.windMs as number) < 0.5
+                                ? "Windstill"
+                                : "Wind " + String(Math.round(((wind.windDirDeg as number) % 360 + 360) % 360) || 360).padStart(3, "0") + "° · " + Math.round(wind.windMs as number) + " m/s"}
+                        </div>
+                    )}
+                </div>
                 {best && (
                     <button
                         style={{ ...btn, padding: narrow ? "8px 11px" : "9px 13px", background: "rgba(232,244,236,0.95)", color: "#1E3340" }}
@@ -2356,18 +3121,7 @@ export default function LiveVerkehr3D(props: {
                         </span>
                     </button>
                 )}
-                {follow && (
-                    <div style={{ ...pill, padding: "8px 8px 8px 12px", display: "flex", alignItems: "center", gap: 10 }}>
-                        <div>
-                            <div style={{ fontSize: 11, color: COLORS.ink2, fontWeight: 600 }}>Du folgst</div>
-                            <div style={{ fontSize: 14, fontWeight: 700 }}>{follow.title}</div>
-                            {follow.sub && <div style={{ fontSize: 12, color: COLORS.ink2 }}>{follow.sub}</div>}
-                        </div>
-                        <button style={{ ...btn, boxShadow: "none", background: "#EEF3F6" }} onClick={() => engineRef.current?.goHome()}>
-                            Übersicht
-                        </button>
-                    </div>
-                )}
+                {!narrow && card}
                 {!inReplay && session && !empty && mode === "live" && (
                     <button style={{ ...btn, padding: "8px 12px", fontSize: 12 }} onClick={startReplay}>
                         ▶ Zeitraffer der letzten Flüge
@@ -2380,12 +3134,68 @@ export default function LiveVerkehr3D(props: {
                     <div style={{ ...pill, padding: "8px 12px", display: "flex", flexDirection: "column", gap: 2, maxWidth: 300, background: "rgba(234,243,253,0.95)" }}>
                         <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: COLORS.sky }}>Demo-Daten</div>
                         {mode === "fallback" && <div style={{ fontSize: 12, color: COLORS.text, fontWeight: 600 }}>Live-Daten gerade nicht erreichbar</div>}
-                        {showDemoHint && !narrow && <div style={{ fontSize: 12, color: COLORS.ink2, lineHeight: 1.4 }}>Simulierte Flüge zur Vorschau, keine echten Flugzeuge.</div>}
+                        {showDemoHint && !narrow && !follow && <div style={{ fontSize: 12, color: COLORS.ink2, lineHeight: 1.4 }}>Simulierte Flüge zur Vorschau, keine echten Flugzeuge.</div>}
                     </div>
                 )}
             </div>
 
-            {empty && (
+            {/* Bedienleiste oben rechts */}
+            {ready && (
+                <div role="toolbar" aria-label="Ansicht steuern" aria-orientation="vertical" style={{ ...pill, position: "absolute", top: edge, right: edge, zIndex: 4, padding: 3, display: "flex", flexDirection: "column", gap: 1 }}>
+                    <button style={ctl(fsActive)} onClick={toggleFullscreen} aria-label={fsActive ? "Vollbild beenden" : "Vollbild"} title={fsActive ? "Vollbild beenden" : "Vollbild"} aria-pressed={fsActive}>
+                        <Icon>{fsActive ? <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" /> : <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />}</Icon>
+                    </button>
+                    {sep}
+                    <button style={ctl(false)} onClick={() => engineRef.current?.zoomBy(0.65)} aria-label="Hineinzoomen" title="Hineinzoomen">
+                        <Icon><path d="M12 5v14M5 12h14" /></Icon>
+                    </button>
+                    <button style={ctl(false)} onClick={() => engineRef.current?.zoomBy(1.5)} aria-label="Herauszoomen" title="Herauszoomen">
+                        <Icon><path d="M5 12h14" /></Icon>
+                    </button>
+                    {sep}
+                    <button style={ctl(false)} onClick={() => engineRef.current?.goHome()} aria-label="Zum Platz" title="Zum Platz">
+                        <Icon>
+                            <circle cx="12" cy="12" r="7" />
+                            <circle cx="12" cy="12" r="2.2" />
+                            <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+                        </Icon>
+                    </button>
+                    <button style={ctl(topView)} onClick={() => engineRef.current?.setTop(!topView)} aria-label="Draufsicht" title={topView ? "Zurück zur vorigen Ansicht" : "Draufsicht"} aria-pressed={topView}>
+                        <Icon>
+                            <path d="M9 4L3 6.5v13L9 17l6 2.5 6-2.5v-13L15 6.5 9 4z" />
+                            <path d="M9 4v13M15 6.5v13" />
+                        </Icon>
+                    </button>
+                    <button style={ctl(tourOn)} onClick={toggleTour} aria-label="Kamerafahrt" title={tourOn ? "Kamerafahrt ausschalten" : "Kamerafahrt einschalten"} aria-pressed={tourOn}>
+                        <Icon>
+                            <rect x="2.5" y="7" width="13" height="10" rx="2.5" />
+                            <path d="M15.5 10.5L21 7.5v9l-5.5-3" />
+                            {!tourOn && <path d="M3 3l18 18" />}
+                        </Icon>
+                    </button>
+                    {sep}
+                    <button style={ctl(listOpen)} onClick={() => { setListOpen((o) => !o); setListCollapsed(false) }} aria-label="Liste der Flugzeuge" title="Liste" aria-pressed={listOpen}>
+                        <Icon>
+                            <path d="M9 6h11M9 12h11M9 18h11" />
+                            <path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01" strokeWidth={3} />
+                        </Icon>
+                    </button>
+                </div>
+            )}
+
+            {/* Liste am Desktop: rechts neben der Bedienleiste */}
+            {ready && listOpen && !sheet && (
+                <div
+                    style={{
+                        ...pill, position: "absolute", top: edge, right: edge + CLUSTER_W + 10, width: 300, maxWidth: "calc(100% - " + (edge * 2 + CLUSTER_W + 10) + "px)",
+                        maxHeight: Math.max(160, box.h - edge - bottomReserve), zIndex: 4, display: "flex", flexDirection: "column", overflow: "hidden",
+                    }}
+                >
+                    {listBody}
+                </div>
+            )}
+
+            {empty && !(narrow && follow) && !(sheet && listOpen) && (
                 <div style={{ position: "absolute", left: "50%", top: narrow ? "auto" : "50%", bottom: narrow ? 64 : "auto", transform: narrow ? "translateX(-50%)" : "translate(-50%,-50%)", zIndex: 2, width: "min(360px, calc(100% - 24px))" }}>
                     <div style={{ ...pill, padding: "16px 18px", textAlign: "center" }}>
                         <div style={{ fontFamily: display, fontWeight: 700, fontSize: 18 }}>Gerade ist niemand in der Luft</div>
@@ -2409,8 +3219,12 @@ export default function LiveVerkehr3D(props: {
                 </div>
             )}
 
-            {/* Unten: Zeitraffer-Leiste, Legende und Quellen in einem Block, damit nichts überlappt */}
+            {/* Unten: Infokarte und Liste (Handy), Zeitraffer-Leiste, Legende und Quellen in einem Block, damit nichts überlappt */}
             <div style={{ position: "absolute", left: narrow ? 10 : 18, right: narrow ? 10 : 18, bottom: narrow ? 10 : 18, zIndex: 3, display: "flex", flexDirection: "column", gap: 8, pointerEvents: "none" }}>
+                {narrow && !(sheet && listOpen) && <div style={{ marginRight: cardBeside ? CLUSTER_W + edge - 10 + 8 : 0 }}>{card}</div>}
+                {sheet && ready && listOpen && (
+                    <div style={{ ...pill, pointerEvents: "auto", maxHeight: listCollapsed ? "none" : sheetMax, marginRight: sheetBeside ? CLUSTER_W + edge - (narrow ? 10 : 18) + 8 : 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>{listBody}</div>
+                )}
                 {inReplay && (
                     <div style={{ ...pill, pointerEvents: "auto", alignSelf: "center", width: "100%", maxWidth: 560, boxSizing: "border-box", padding: "8px 10px", display: "flex", alignItems: "center", gap: 10 }}>
                         <button style={{ ...btn, boxShadow: "none", background: "#EEF3F6", padding: "6px 10px" }} onClick={() => setReplay((r) => (r ? { ...r, playing: !r.playing } : r))} aria-label={replay!.playing ? "Pause" : "Abspielen"}>
@@ -2436,7 +3250,7 @@ export default function LiveVerkehr3D(props: {
                         </button>
                     </div>
                 )}
-                <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 10 }}>
+                <div ref={rowRef} style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 10 }}>
                     {!narrow && !inReplay ? (
                         <div style={{ ...pill, pointerEvents: "auto", padding: "10px 14px", display: "flex", gap: 14, alignItems: "center", fontSize: 12, color: COLORS.ink2, flex: "none" }}>
                             {[
@@ -2463,7 +3277,7 @@ export default function LiveVerkehr3D(props: {
                             Open Glider Network
                         </a>{" "}
                         (ODbL)
-                        {(credit || (weather && cloudsOn)) && narrow && !creditsOpen && (
+                        {(credit || weather) && narrow && !creditsOpen && (
                             <>
                                 {" · "}
                                 <button onClick={() => setCreditsOpen(true)} style={{ border: "none", background: "none", padding: 0, font: "inherit", color: COLORS.sky, textDecoration: "underline", cursor: "pointer" }}>
@@ -2471,7 +3285,7 @@ export default function LiveVerkehr3D(props: {
                                 </button>
                             </>
                         )}
-                        {(!narrow || creditsOpen) && weather && cloudsOn && (
+                        {(!narrow || creditsOpen) && weather && (
                             <>
                                 {" · Wetter: "}
                                 <a href="https://open-meteo.com" target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
@@ -2506,4 +3320,6 @@ addPropertyControls(LiveVerkehr3D, {
     clouds: { type: ControlType.Boolean, title: "Wolken", defaultValue: true },
     timelapse: { type: ControlType.Boolean, title: "Zeitraffer", defaultValue: true },
     imageryBase: { type: ControlType.String, title: "Luftbild-Ordner", defaultValue: "", placeholder: "leer = eingebaute Luftbilder" },
+    showLabels: { type: ControlType.Enum, title: "Kennzeichen", defaultValue: "all", options: ["all", "club", "none"], optionTitles: ["Alle", "Nur Verein", "Keine"] },
+    clubHighlight: { type: ControlType.Boolean, title: "Verein hervorheben", defaultValue: true },
 })

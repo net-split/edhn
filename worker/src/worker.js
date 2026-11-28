@@ -6,12 +6,13 @@
 //  - Privatsphäre-Wünsche aus der OGN-Gerätedatenbank (DDB) werden befolgt:
 //    tracked=N -> Flugzeug erscheint nie; identified=N -> keine Kennung/kein Typ.
 //  - Stealth- und No-Track-Bit im Funksignal -> Flugzeug erscheint nie.
-//  - Live-Cache max. 5 min. Der Verlauf für den Zeitraffer (D1) hält höchstens 24 h
-//    und wird bei jedem Cron-Lauf bereinigt (siehe history.js).
+//  - Live-Cache max. 5 min. Der Verlauf für den Zeitraffer und die Tagesbilanz (D1)
+//    halten höchstens 24 h und werden bei jedem Cron-Lauf bereinigt (history.js, stats.js).
 
 import { connect } from "cloudflare:sockets";
 import { parseBeacon } from "./parse.js";
-import { collectMinute, ensureSchema, historyBody, historyIndexBody, historyWindow } from "./history.js";
+import { collectMinute, ensureSchema, historyBody, historyIndexBody, historyWindow, oldestAllowedS } from "./history.js";
+import { statsBody } from "./stats.js";
 import { getWeather, WEATHER_SOURCE } from "./weather.js";
 
 const DEFAULTS = {
@@ -69,6 +70,25 @@ export default {
         return json({ error: "Verlauf gerade nicht verfügbar", detail: String(err).slice(0, 200), rows: [] }, cors, 503);
       }
     }
+    if (url.pathname === "/stats") {
+      if (!env.DB) return json({ error: "Keine Tagesbilanz konfiguriert", source: SOURCE }, cors, 404);
+      try {
+        const minute = Math.floor(Date.now() / 60000);
+        const key = new Request(`https://stats-cache.edhn.invalid/${minute}`);
+        const cache = caches.default;
+        const hit = await cache.match(key);
+        let body;
+        if (hit) body = await hit.text();
+        else {
+          await ensureSchema(env.DB);
+          body = await statsBody(env.DB, oldestAllowedS());
+          ctx.waitUntil(cache.put(key, new Response(body, { headers: { "cache-control": "max-age=60" } })));
+        }
+        return new Response(body, { headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=30" } });
+      } catch (err) {
+        return json({ error: "Tagesbilanz gerade nicht verfügbar", detail: String(err).slice(0, 200), source: SOURCE }, cors, 503);
+      }
+    }
     if (url.pathname === "/weather") {
       try {
         return json(await getWeather(cfg), cors, 200, 600);
@@ -77,7 +97,7 @@ export default {
       }
     }
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response("EDHN Live-Verkehr. Daten: Open Glider Network (ODbL). Endpunkte: /traffic, /history, /weather", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
+      return new Response("EDHN Live-Verkehr. Daten: Open Glider Network (ODbL). Endpunkte: /traffic, /history, /stats, /weather", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
     }
     return new Response("Not found", { status: 404, headers: cors });
   },

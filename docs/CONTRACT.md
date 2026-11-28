@@ -98,6 +98,11 @@ Zählt nur Luftfahrzeuge, deren FLARM- oder OGN-Signal empfangen wird.
 - `club`: Vereinsflugzeuge (Liste `CLUB_FLEET` im Worker), die heute empfangen wurden. Nur wenn sie in der OGN-Datenbank identifizierbar sind.
 - `reg`/`model` nur bei identifizierten Geräten (DDB `identified` nicht `N`), sonst `null`. Privatsphäre wie bei `/traffic`.
 - `records`: Werte des Tages oder `null`. Nichts wird länger als 24 h gespeichert.
+  - `maxAgl`: höchste Höhe über Grund eines Luftfahrzeugs in der Luft im 40-km-Umkreis (ohne jet/unknown über 6.000 m), `t` = Zeit dieser Position.
+  - `longestFlight`: längste Flugdauer einer heute am Platz erkannten Landung mit bekannter Startzeit, `t` = Landezeit.
+- `club[].airborne`: in der Luft und in den letzten 3 min empfangen. `aglM`: letzte Höhe über Grund, `0`, wenn nicht `airborne`. `lastSeen`: letzter gespeicherter Empfang (auf etwa 3 min genau). `flightsToday`: größere Zahl aus Starts und Landungen des Tages.
+- `updated`: Minute der letzten gespeicherten Verlaufszeile des Tages (sonst aktuelle Minute).
+- Alle Zeiten in Unix-Sekunden.
 - Cachebar 30 bis 60 s.
 
 ### Vereinsflotte (Stand Seite /flotte, 28.11.2026)

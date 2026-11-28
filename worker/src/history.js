@@ -13,6 +13,7 @@
 
 import { connect } from "cloudflare:sockets";
 import { parseBeacon } from "./parse.js";
+import { STATS_SCHEMA, clubAircraft, flightStatements, purgeStatements } from "./stats.js";
 
 export const DAY_S = 24 * 3600;
 const MARGIN_S = 180; // Sicherheitsabstand zur 24-h-Grenze (Cache-Laufzeiten)
@@ -20,13 +21,14 @@ export const MAX_WINDOW_S = 4 * 3600;
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS minutes (ts INTEGER PRIMARY KEY, air INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  ...STATS_SCHEMA,
 ];
-let schemaReady = false;
+const schemaReady = new WeakSet();
 
 export async function ensureSchema(db) {
-  if (schemaReady) return;
+  if (schemaReady.has(db)) return;
   await db.batch(SCHEMA.map((s) => db.prepare(s)));
-  schemaReady = true;
+  schemaReady.add(db);
 }
 
 /** Ältestes erlaubtes Datum (Sekunden): alles davor wird gelöscht und nie ausgeliefert. */
@@ -84,13 +86,15 @@ export async function readAprsSampled(cfg, readMs, sampleMs) {
   return out;
 }
 
-/** Löscht alles, was älter als erlaubt ist. Läuft bei jedem Cron zuerst und unabhängig. */
+/** Löscht alles, was älter als erlaubt ist (Verlauf, Ereignisse, Zustände). Läuft bei jedem Cron zuerst und unabhängig. */
 export async function purgeOld(db, nowMs = Date.now()) {
-  await db.prepare("DELETE FROM minutes WHERE ts < ?").bind(oldestAllowedS(nowMs)).run();
+  const oldest = oldestAllowedS(nowMs);
+  await db.batch([db.prepare("DELETE FROM minutes WHERE ts < ?").bind(oldest), ...purgeStatements(db, oldest)]);
 }
 
 /**
- * Cron-Lauf: alte Daten löschen, sammeln, filtern, als eine Zeile in D1 schreiben.
+ * Cron-Lauf: alte Daten löschen, sammeln, filtern, als eine Zeile in D1 schreiben,
+ * Starts/Landungen erkennen (stats.js) und alles in einem db.batch schreiben.
  * deps: { lookupDdb, anonId, categoryFromType, clean } aus worker.js
  */
 export async function collectMinute(scheduledTimeMs, cfg, env, deps) {
@@ -119,41 +123,63 @@ export async function collectMinute(scheduledTimeMs, cfg, env, deps) {
   const minuteS = Math.floor(scheduledTimeMs / 60000) * 60;
   const elev = +cfg.ELEV_M;
   const aircraft = [];
+  const tracks = [];
   let air = 0;
+  const unknownIds = [];
   for (const [key, d] of byDev) {
     const b = d.beacon;
     const entry = b.ddbType ? ddb.get(`${b.ddbType}${b.address}`) : null;
-    if (b.ddbType && !entry) continue; // DDB-Status unbekannt: lieber nicht speichern
+    if (b.ddbType && !entry) {
+      // DDB-Status unbekannt: nicht speichern, aber auch nicht als „verschwunden“ werten
+      unknownIds.push(await deps.anonId(key, minuteS * 1000));
+      continue;
+    }
     if (entry && entry.tracked === "N") continue;
     const identified = entry && !entry.notFound && entry.identified !== "N";
     const type = b.aircraftType || (entry && entry.aircraft_type) || 0;
     const category = b.aircraftType ? b.category : deps.categoryFromType(type);
     if (category === "static") continue;
+    d.fixes.sort((x, y) => x.ts - y.ts);
     const fixes = d.fixes
       .filter((f) => f.ts / 1000 - minuteS > -60 && f.ts / 1000 - minuteS < 120)
-      .sort((x, y) => x.ts - y.ts)
       .map((f) => [Math.round(f.ts / 1000) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
     if (!fixes.length) continue;
     // „in der Luft“ für die Zeitraffer-Auswahl: nur Verkehr unter HISTORY_AIR_MAX_AGL (Verkehrsflugzeuge zählen nicht)
     const maxAgl = +cfg.HISTORY_AIR_MAX_AGL;
     if (d.fixes.some((f) => f.altM - elev < maxAgl && (f.altM - elev > 60 || (f.speedKmh ?? 0) > 40))) air++;
-    aircraft.push({
+    const a = {
       i: await deps.anonId(key, minuteS * 1000),
       c: category,
       r: identified ? deps.clean(entry.registration) : null,
       n: identified ? deps.clean(entry.cn) : null,
       m: identified ? deps.clean(entry.aircraft_model) : null,
       p: fixes,
+    };
+    aircraft.push(a);
+    // Für die Tagesbilanz: alle Positionen des Laufs mit Geschwindigkeit aus den Meldungen
+    const fleet = clubAircraft(a.r);
+    tracks.push({
+      id: a.i, cat: category,
+      reg: fleet ? fleet.reg : a.r, model: fleet ? fleet.model : a.m, club: !!fleet,
+      fixes: d.fixes.map((f) => ({ ts: Math.round(f.ts / 1000), lat: f.lat, lon: f.lon, agl: f.altM - elev, speed: f.speedKmh, climb: f.climbMs })),
     });
   }
 
-  if (aircraft.length) {
-    await db
-      .prepare("INSERT OR REPLACE INTO minutes (ts, air, data) VALUES (?, ?, ?)")
-      .bind(minuteS, air, JSON.stringify({ t0: minuteS, a: aircraft }))
-      .run();
+  // Fehler in der Tagesbilanz dürfen den Verlauf nicht verhindern
+  let flights = { stmts: [], upserts: 0, events: 0 };
+  try {
+    flights = await flightStatements(db, tracks, cfg, Date.now(), { skipSweep: beacons.length === 0, extraSeen: unknownIds });
+  } catch (err) {
+    flights.error = String(err).slice(0, 200);
   }
-  return { minute: minuteS, aircraft: aircraft.length, air, beacons: beacons.length };
+  const stmts = flights.stmts;
+  if (aircraft.length) {
+    stmts.unshift(
+      db.prepare("INSERT OR REPLACE INTO minutes (ts, air, data) VALUES (?, ?, ?)").bind(minuteS, air, JSON.stringify({ t0: minuteS, a: aircraft }))
+    );
+  }
+  if (stmts.length) await db.batch(stmts);
+  return { minute: minuteS, aircraft: aircraft.length, air, beacons: beacons.length, stateWrites: flights.upserts, events: flights.events, ...(flights.error ? { statsError: flights.error } : {}) };
 }
 
 /**

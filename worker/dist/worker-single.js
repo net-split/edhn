@@ -79,18 +79,284 @@ function round(v, d) {
 
 // src/history.js
 import { connect } from "cloudflare:sockets";
+
+// src/stats.js
+var SOURCE = "Open Glider Network (ODbL)";
+var NEAR_M = 3e3;
+var AIR_AGL = 60;
+var AIR_KMH = 55;
+var GND_AGL = 30;
+var GND_KMH = 25;
+var LOW_AGL = 150;
+var LOST_S = 240;
+var SWEEP_BACK_S = 1800;
+var AIRBORNE_S = 180;
+var AIRBORNE_MAX_AGL = 3e3;
+var RECORD_EXCL_CATS = /* @__PURE__ */ new Set(["jet", "unknown"]);
+var RECORD_EXCL_AGL = 6e3;
+var KEEP_AIR_S = 90;
+var KEEP_GROUND_S = 180;
+var KEEP_HIGH_S = 600;
+var MAX_STEP_M = 25;
+var CLUB_FLEET = {
+  "D-EIBK": "Piper PA-28-161 Warrior",
+  "D-ELTX": "Tecnam P2008 JC MkII",
+  "D-EOJT": "Cessna C150",
+  "D-KSHN": "SF25C Turbo-Falke",
+  "D-1621": "ASK 21",
+  "D-8322": "DG 505",
+  "D-2833": "LS-4",
+  "D-9491": "ASW-17",
+  "D-8847": "Club Astir 3b",
+  "D-4196": "Astir CS",
+  "F-HGBZ": "Pipistrel Velis Electro"
+};
+var normReg = (s) => s ? String(s).toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+var FLEET_BY_NORM = new Map(Object.entries(CLUB_FLEET).map(([reg, model]) => [normReg(reg), { reg, model }]));
+function clubAircraft(reg) {
+  return reg ? FLEET_BY_NORM.get(normReg(reg)) || null : null;
+}
+var BERLIN = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Europe/Berlin",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23"
+});
+function berlinParts(ms) {
+  const p = {};
+  for (const x of BERLIN.formatToParts(new Date(ms))) p[x.type] = x.value;
+  return p;
+}
+function berlinOffsetMs(ms) {
+  const p = berlinParts(ms);
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1e3) * 1e3;
+}
+function berlinDay(nowMs = Date.now()) {
+  const p = berlinParts(nowMs);
+  const midUtc = Date.UTC(+p.year, +p.month - 1, +p.day);
+  const startMs = midUtc - berlinOffsetMs(midUtc - berlinOffsetMs(nowMs));
+  return { day: `${p.year}-${p.month}-${p.day}`, startS: Math.floor(startMs / 1e3) };
+}
+var RAD = Math.PI / 180;
+function distM(lat1, lon1, lat2, lon2) {
+  const x = (lon2 - lon1) * RAD * Math.cos((lat1 + lat2) / 2 * RAD);
+  const y = (lat2 - lat1) * RAD;
+  return Math.sqrt(x * x + y * y) * 6371e3;
+}
+function classify(f) {
+  const v = f.speed ?? 0;
+  if (f.agl > AIR_AGL || v > AIR_KMH) return "air";
+  if (f.agl < GND_AGL && v < GND_KMH) return "ground";
+  return null;
+}
+var initialState = (f) => classify(f) || (f.agl > 50 || (f.speed ?? 0) > 40 ? "air" : "ground");
+var climbing = (f, next) => f.climb != null && f.climb > 0.3 || next != null && next.agl - f.agl >= 3;
+var recordEligible = (cat, agl) => !(RECORD_EXCL_CATS.has(cat) && agl > RECORD_EXCL_AGL);
+function detectFlights({ nowS, dayStartS, center, tracks, prev, sweep = [] }) {
+  const near = (lat, lon) => lat != null && distM(lat, lon, center.lat, center.lon) <= NEAR_M;
+  const upserts = [];
+  const events = [];
+  const seen = /* @__PURE__ */ new Set();
+  const ev = (row, ts, type, inferred, flightMin = null) => events.push({ ts, type, ac: row.id, reg: row.reg, model: row.model, cat: row.cat, club: row.club ? 1 : 0, inferred: inferred ? 1 : 0, flight_min: flightMin });
+  const landing = (row, ts, inferred) => {
+    const min = row.takeoff_ts != null && ts >= row.takeoff_ts ? Math.round((ts - row.takeoff_ts) / 60) : null;
+    ev(row, ts, "landing", inferred, min);
+  };
+  for (const t of tracks) {
+    const fixes = t.fixes.slice().sort((a, b) => a.ts - b.ts);
+    if (!fixes.length) continue;
+    seen.add(t.id);
+    const old = prev.get(t.id) || null;
+    if (!old && fixes.every((f) => !recordEligible(t.cat, f.agl))) continue;
+    const row = old ? { ...old, reg: t.reg, model: t.model, cat: t.cat, club: t.club ? 1 : 0 } : { id: t.id, ts: null, state: null, lat: null, lon: null, agl: null, takeoff_ts: null, reg: t.reg, model: t.model, cat: t.cat, club: t.club ? 1 : 0, max_agl: null, max_ts: null };
+    if (row.max_ts != null && row.max_ts < dayStartS) {
+      row.max_agl = null;
+      row.max_ts = null;
+    }
+    let fresh = !old || fixes[0].ts - old.ts > LOST_S + keepInterval(old, near(old.lat, old.lon));
+    for (let i = 0; i < fixes.length; i++) {
+      const f = fixes[i];
+      const isNear = near(f.lat, f.lon);
+      const cls = classify(f);
+      if (row.state === null) {
+        row.state = initialState(f);
+        if (row.state === "air" && isNear && f.agl < LOW_AGL && climbing(f, fixes[i + 1])) {
+          row.takeoff_ts = f.ts;
+          ev(row, f.ts, "takeoff", true);
+        }
+      } else if (fresh && cls && cls !== row.state) {
+        if (cls === "air") {
+          row.takeoff_ts = null;
+          if (isNear && f.agl < LOW_AGL && climbing(f, fixes[i + 1])) {
+            row.takeoff_ts = f.ts;
+            ev(row, f.ts, "takeoff", true);
+          }
+        } else {
+          if (isNear) landing(row, f.ts, true);
+          row.takeoff_ts = null;
+        }
+        row.state = cls;
+      } else if (cls && cls !== row.state) {
+        if (cls === "air") {
+          row.takeoff_ts = f.ts;
+          if (isNear) ev(row, f.ts, "takeoff", false);
+        } else {
+          if (isNear) landing(row, f.ts, false);
+          row.takeoff_ts = null;
+        }
+        row.state = cls;
+      }
+      fresh = false;
+      if (row.state === "air" && f.ts >= dayStartS && recordEligible(t.cat, f.agl) && (row.max_agl == null || f.agl > row.max_agl)) {
+        row.max_agl = Math.round(f.agl);
+        row.max_ts = f.ts;
+      }
+    }
+    const last = fixes[fixes.length - 1];
+    row.ts = last.ts;
+    row.lat = Math.round(last.lat * 1e5) / 1e5;
+    row.lon = Math.round(last.lon * 1e5) / 1e5;
+    row.agl = Math.round(last.agl);
+    if (needsWrite(old, row, near(row.lat, row.lon), dayStartS)) upserts.push(row);
+  }
+  for (const s of sweep) {
+    if (seen.has(s.id) || s.state !== "air") continue;
+    if (nowS - s.ts <= LOST_S || s.agl == null || s.agl >= LOW_AGL || !near(s.lat, s.lon)) continue;
+    const row = { ...s };
+    landing(row, s.ts, true);
+    row.state = "ground";
+    row.takeoff_ts = null;
+    upserts.push(row);
+  }
+  return { upserts, events };
+}
+function keepInterval(old, isNear) {
+  if (!old) return 0;
+  if (old.agl != null && old.agl >= AIRBORNE_MAX_AGL) return KEEP_HIGH_S;
+  if (old.state === "air") return isNear ? 0 : KEEP_AIR_S;
+  if (old.agl != null && old.agl >= GND_AGL) return 0;
+  return KEEP_GROUND_S;
+}
+function needsWrite(old, row, isNear, dayStartS) {
+  if (!old) return true;
+  if (row.state !== old.state || row.takeoff_ts !== old.takeoff_ts) return true;
+  if (row.reg !== old.reg || row.model !== old.model || row.cat !== old.cat || row.club !== old.club) return true;
+  if (row.max_ts !== old.max_ts) {
+    if (old.max_ts == null || old.max_ts < dayStartS || row.max_agl == null) return true;
+    if (row.max_agl - old.max_agl >= MAX_STEP_M) return true;
+  }
+  const dt = row.ts - old.ts;
+  if (dt <= 0) return false;
+  const low = row.agl < AIRBORNE_MAX_AGL || old.agl < AIRBORNE_MAX_AGL;
+  if (!low) return dt >= KEEP_HIGH_S;
+  if (row.state === "air" && isNear) return true;
+  return dt >= (row.state === "air" ? KEEP_AIR_S : KEEP_GROUND_S);
+}
+var STATS_SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS ac_state (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, state TEXT NOT NULL, lat REAL, lon REAL, agl INTEGER, takeoff_ts INTEGER, reg TEXT, model TEXT, cat TEXT, club INTEGER NOT NULL DEFAULT 0, max_agl INTEGER, max_ts INTEGER) WITHOUT ROWID",
+  "CREATE INDEX IF NOT EXISTS ac_state_ts ON ac_state (ts)",
+  "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, type TEXT NOT NULL, ac TEXT, reg TEXT, model TEXT, cat TEXT, club INTEGER NOT NULL DEFAULT 0, inferred INTEGER NOT NULL DEFAULT 0, flight_min INTEGER)",
+  "CREATE INDEX IF NOT EXISTS events_ts ON events (ts)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS events_once ON events (ac, type, ts)"
+];
+var COLS = "id, ts, state, lat, lon, agl, takeoff_ts, reg, model, cat, club, max_agl, max_ts";
+var LOAD_SQL = `SELECT ${COLS} FROM ac_state WHERE id IN (SELECT value FROM json_each(?)) UNION ALL SELECT ${COLS} FROM ac_state WHERE ts >= ? AND ts < ? AND state = 'air' AND agl < ${LOW_AGL}`;
+var UPSERT_SQL = `INSERT INTO ac_state (${COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET ts = excluded.ts, state = excluded.state, lat = excluded.lat, lon = excluded.lon, agl = excluded.agl, takeoff_ts = excluded.takeoff_ts, reg = excluded.reg, model = excluded.model, cat = excluded.cat, club = excluded.club, max_agl = excluded.max_agl, max_ts = excluded.max_ts`;
+var EVENT_SQL = "INSERT OR IGNORE INTO events (ts, type, ac, reg, model, cat, club, inferred, flight_min) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+var purgeStatements = (db, oldestS) => [
+  db.prepare("DELETE FROM events WHERE ts < ?").bind(oldestS),
+  db.prepare("DELETE FROM ac_state WHERE ts < ?").bind(oldestS)
+];
+async function flightStatements(db, tracks, cfg, nowMs = Date.now(), opts = {}) {
+  const nowS = Math.floor(nowMs / 1e3);
+  const { results } = await db.prepare(LOAD_SQL).bind(JSON.stringify(tracks.map((t) => t.id)), nowS - SWEEP_BACK_S, nowS - LOST_S).all();
+  const ids = new Set(tracks.map((t) => t.id));
+  const prev = /* @__PURE__ */ new Map();
+  const sweep = [];
+  const extra = new Set(opts.extraSeen || []);
+  for (const r of results || []) {
+    if (ids.has(r.id)) prev.set(r.id, r);
+    else if (!opts.skipSweep && !extra.has(r.id)) sweep.push(r);
+  }
+  const { upserts, events } = detectFlights({
+    nowS,
+    dayStartS: berlinDay(nowMs).startS,
+    center: { lat: +cfg.CENTER_LAT, lon: +cfg.CENTER_LON },
+    tracks,
+    prev,
+    sweep
+  });
+  const stmts = [];
+  for (const r of upserts) {
+    stmts.push(db.prepare(UPSERT_SQL).bind(r.id, r.ts, r.state, r.lat, r.lon, r.agl, r.takeoff_ts, r.reg, r.model, r.cat, r.club, r.max_agl, r.max_ts));
+  }
+  for (const e of events) {
+    stmts.push(db.prepare(EVENT_SQL).bind(e.ts, e.type, e.ac, e.reg, e.model, e.cat, e.club, e.inferred, e.flight_min));
+  }
+  return { stmts, upserts: upserts.length, events: events.length };
+}
+async function statsBody(db, oldestS, nowMs = Date.now()) {
+  const nowS = Math.floor(nowMs / 1e3);
+  const { day, startS } = berlinDay(nowMs);
+  const from = Math.max(startS, oldestS);
+  const q = (sql, ...args) => db.prepare(sql).bind(...args);
+  const res = await db.batch([
+    q("SELECT ts, type, reg, model, cat, club, inferred FROM events WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 20", from),
+    q("SELECT COALESCE(SUM(type = 'takeoff'), 0) AS takeoffs, COALESCE(SUM(type = 'landing'), 0) AS landings FROM events WHERE ts >= ?", from),
+    q(`SELECT COUNT(*) AS n FROM ac_state WHERE ts >= ? AND state = 'air' AND agl < ${AIRBORNE_MAX_AGL}`, Math.max(nowS - AIRBORNE_S, from)),
+    q("SELECT reg, state, agl, MAX(ts) AS ts FROM ac_state WHERE ts >= ? AND club = 1 GROUP BY reg", from),
+    q("SELECT reg, SUM(type = 'takeoff') AS t, SUM(type = 'landing') AS l FROM events WHERE ts >= ? AND club = 1 GROUP BY reg", from),
+    q("SELECT max_agl, max_ts, reg, model FROM ac_state WHERE max_ts >= ? AND max_agl IS NOT NULL ORDER BY max_agl DESC, max_ts LIMIT 1", from),
+    q("SELECT flight_min, reg, model, cat, ts FROM events WHERE ts >= ? AND type = 'landing' AND flight_min > 0 ORDER BY flight_min DESC, ts DESC LIMIT 1", from),
+    q("SELECT MAX(ts) AS ts FROM minutes WHERE ts >= ?", from)
+  ]);
+  const rows = (i) => res[i] && res[i].results || [];
+  const [counts] = rows(1);
+  const flights = new Map(rows(4).map((r) => [r.reg, Math.max(r.t || 0, r.l || 0)]));
+  const club = rows(3).map((r) => {
+    const fleet = clubAircraft(r.reg);
+    if (!fleet) return null;
+    const airborne = r.state === "air" && nowS - r.ts <= AIRBORNE_S;
+    return { reg: fleet.reg, model: fleet.model, airborne, aglM: airborne ? Math.max(0, r.agl) : 0, lastSeen: r.ts, flightsToday: flights.get(r.reg) || 0 };
+  }).filter(Boolean).sort((a, b) => b.airborne - a.airborne || b.lastSeen - a.lastSeen);
+  const [mx] = rows(5);
+  const [lf] = rows(6);
+  const [upd] = rows(7);
+  const body = {
+    day,
+    updated: upd && upd.ts || Math.floor(nowS / 60) * 60,
+    takeoffs: counts && counts.takeoffs || 0,
+    landings: counts && counts.landings || 0,
+    airborne: (rows(2)[0] || {}).n || 0,
+    events: rows(0).map((e) => ({ t: e.ts, type: e.type, reg: e.reg ?? null, model: e.model ?? null, category: e.cat || "unknown", club: !!e.club, inferred: !!e.inferred })),
+    club,
+    records: {
+      maxAgl: mx ? { aglM: mx.max_agl, reg: mx.reg ?? null, model: mx.model ?? null, t: mx.max_ts } : null,
+      longestFlight: lf ? { minutes: lf.flight_min, reg: lf.reg ?? null, model: lf.model ?? null, category: lf.cat || "unknown", t: lf.ts } : null
+    },
+    source: SOURCE
+  };
+  return JSON.stringify(body);
+}
+
+// src/history.js
 var DAY_S = 24 * 3600;
 var MARGIN_S = 180;
 var MAX_WINDOW_S = 4 * 3600;
 var SCHEMA = [
   "CREATE TABLE IF NOT EXISTS minutes (ts INTEGER PRIMARY KEY, air INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+  "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  ...STATS_SCHEMA
 ];
-var schemaReady = false;
+var schemaReady = /* @__PURE__ */ new WeakSet();
 async function ensureSchema(db) {
-  if (schemaReady) return;
+  if (schemaReady.has(db)) return;
   await db.batch(SCHEMA.map((s) => db.prepare(s)));
-  schemaReady = true;
+  schemaReady.add(db);
 }
 var oldestAllowedS = (nowMs = Date.now()) => Math.floor(nowMs / 1e3) - DAY_S + MARGIN_S;
 var sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
@@ -150,7 +416,8 @@ async function readAprsSampled(cfg, readMs, sampleMs) {
   return out;
 }
 async function purgeOld(db, nowMs = Date.now()) {
-  await db.prepare("DELETE FROM minutes WHERE ts < ?").bind(oldestAllowedS(nowMs)).run();
+  const oldest = oldestAllowedS(nowMs);
+  await db.batch([db.prepare("DELETE FROM minutes WHERE ts < ?").bind(oldest), ...purgeStatements(db, oldest)]);
 }
 async function collectMinute(scheduledTimeMs, cfg, env, deps) {
   const db = env.DB;
@@ -175,33 +442,59 @@ async function collectMinute(scheduledTimeMs, cfg, env, deps) {
   const minuteS = Math.floor(scheduledTimeMs / 6e4) * 60;
   const elev = +cfg.ELEV_M;
   const aircraft = [];
+  const tracks = [];
   let air = 0;
+  const unknownIds = [];
   for (const [key, d] of byDev) {
     const b = d.beacon;
     const entry = b.ddbType ? ddb.get(`${b.ddbType}${b.address}`) : null;
-    if (b.ddbType && !entry) continue;
+    if (b.ddbType && !entry) {
+      unknownIds.push(await deps.anonId(key, minuteS * 1e3));
+      continue;
+    }
     if (entry && entry.tracked === "N") continue;
     const identified = entry && !entry.notFound && entry.identified !== "N";
     const type = b.aircraftType || entry && entry.aircraft_type || 0;
     const category = b.aircraftType ? b.category : deps.categoryFromType(type);
     if (category === "static") continue;
-    const fixes = d.fixes.filter((f) => f.ts / 1e3 - minuteS > -60 && f.ts / 1e3 - minuteS < 120).sort((x, y) => x.ts - y.ts).map((f) => [Math.round(f.ts / 1e3) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
+    d.fixes.sort((x, y) => x.ts - y.ts);
+    const fixes = d.fixes.filter((f) => f.ts / 1e3 - minuteS > -60 && f.ts / 1e3 - minuteS < 120).map((f) => [Math.round(f.ts / 1e3) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
     if (!fixes.length) continue;
     const maxAgl = +cfg.HISTORY_AIR_MAX_AGL;
     if (d.fixes.some((f) => f.altM - elev < maxAgl && (f.altM - elev > 60 || (f.speedKmh ?? 0) > 40))) air++;
-    aircraft.push({
+    const a = {
       i: await deps.anonId(key, minuteS * 1e3),
       c: category,
       r: identified ? deps.clean(entry.registration) : null,
       n: identified ? deps.clean(entry.cn) : null,
       m: identified ? deps.clean(entry.aircraft_model) : null,
       p: fixes
+    };
+    aircraft.push(a);
+    const fleet = clubAircraft(a.r);
+    tracks.push({
+      id: a.i,
+      cat: category,
+      reg: fleet ? fleet.reg : a.r,
+      model: fleet ? fleet.model : a.m,
+      club: !!fleet,
+      fixes: d.fixes.map((f) => ({ ts: Math.round(f.ts / 1e3), lat: f.lat, lon: f.lon, agl: f.altM - elev, speed: f.speedKmh, climb: f.climbMs }))
     });
   }
-  if (aircraft.length) {
-    await db.prepare("INSERT OR REPLACE INTO minutes (ts, air, data) VALUES (?, ?, ?)").bind(minuteS, air, JSON.stringify({ t0: minuteS, a: aircraft })).run();
+  let flights = { stmts: [], upserts: 0, events: 0 };
+  try {
+    flights = await flightStatements(db, tracks, cfg, Date.now(), { skipSweep: beacons.length === 0, extraSeen: unknownIds });
+  } catch (err) {
+    flights.error = String(err).slice(0, 200);
   }
-  return { minute: minuteS, aircraft: aircraft.length, air, beacons: beacons.length };
+  const stmts = flights.stmts;
+  if (aircraft.length) {
+    stmts.unshift(
+      db.prepare("INSERT OR REPLACE INTO minutes (ts, air, data) VALUES (?, ?, ?)").bind(minuteS, air, JSON.stringify({ t0: minuteS, a: aircraft }))
+    );
+  }
+  if (stmts.length) await db.batch(stmts);
+  return { minute: minuteS, aircraft: aircraft.length, air, beacons: beacons.length, stateWrites: flights.upserts, events: flights.events, ...flights.error ? { statsError: flights.error } : {} };
 }
 async function historyIndexBody(env) {
   await ensureSchema(env.DB);
@@ -291,7 +584,7 @@ var DEFAULTS = {
   HISTORY_SAMPLE_S: "5",
   HISTORY_AIR_MAX_AGL: "3000"
 };
-var SOURCE = "Open Glider Network (ODbL)";
+var SOURCE2 = "Open Glider Network (ODbL)";
 var DDB_URL = "https://ddb.glidernet.org/download/?j=1&t=1&device_id=";
 var DDB_TTL_S = 6 * 3600;
 var worker_default = {
@@ -306,7 +599,7 @@ var worker_default = {
         const snapshot = await getSnapshot(url, cfg, ctx, env);
         return json(present(snapshot, cfg), cors);
       } catch (err) {
-        return json({ error: "OGN gerade nicht erreichbar", detail: String(err).slice(0, 200), aircraft: [], source: SOURCE }, cors, 503);
+        return json({ error: "OGN gerade nicht erreichbar", detail: String(err).slice(0, 200), aircraft: [], source: SOURCE2 }, cors, 503);
       }
     }
     if (url.pathname === "/history" || url.pathname === "/history/index") {
@@ -325,6 +618,25 @@ var worker_default = {
         return json({ error: "Verlauf gerade nicht verf\xFCgbar", detail: String(err).slice(0, 200), rows: [] }, cors, 503);
       }
     }
+    if (url.pathname === "/stats") {
+      if (!env.DB) return json({ error: "Keine Tagesbilanz konfiguriert", source: SOURCE2 }, cors, 404);
+      try {
+        const minute = Math.floor(Date.now() / 6e4);
+        const key = new Request(`https://stats-cache.edhn.invalid/${minute}`);
+        const cache = caches.default;
+        const hit = await cache.match(key);
+        let body;
+        if (hit) body = await hit.text();
+        else {
+          await ensureSchema(env.DB);
+          body = await statsBody(env.DB, oldestAllowedS());
+          ctx.waitUntil(cache.put(key, new Response(body, { headers: { "cache-control": "max-age=60" } })));
+        }
+        return new Response(body, { headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=30" } });
+      } catch (err) {
+        return json({ error: "Tagesbilanz gerade nicht verf\xFCgbar", detail: String(err).slice(0, 200), source: SOURCE2 }, cors, 503);
+      }
+    }
     if (url.pathname === "/weather") {
       try {
         return json(await getWeather(cfg), cors, 200, 600);
@@ -333,7 +645,7 @@ var worker_default = {
       }
     }
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response("EDHN Live-Verkehr. Daten: Open Glider Network (ODbL). Endpunkte: /traffic, /history, /weather", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
+      return new Response("EDHN Live-Verkehr. Daten: Open Glider Network (ODbL). Endpunkte: /traffic, /history, /stats, /weather", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
     }
     return new Response("Not found", { status: 404, headers: cors });
   },
@@ -412,7 +724,7 @@ function present(snapshot, cfg) {
     updated: new Date(snapshot.builtAt).toISOString(),
     center: { lat: +cfg.CENTER_LAT, lon: +cfg.CENTER_LON, elevM: +cfg.ELEV_M, radiusKm: +cfg.RADIUS_KM },
     aircraft,
-    source: SOURCE
+    source: SOURCE2
   };
 }
 async function readAprs(cfg) {

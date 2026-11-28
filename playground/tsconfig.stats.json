@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "framer": ["./src/framer-stub.tsx"],
+      "react": ["./node_modules/@types/react"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
+      "react-dom/client": ["./node_modules/@types/react-dom/client"]
+    }
+  },
+  "files": ["../framer-components/JetztInDerLuft.tsx", "src/stats-main.tsx", "src/url-modules.d.ts"]
+}
