@@ -16,4 +16,4 @@ crons = ["* * * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "edhn-live-history"
-database_id = "DATABASE_ID_EINTRAGEN"
+database_id = "c3a39e9f-df67-4567-9db9-1ab26174c73c"

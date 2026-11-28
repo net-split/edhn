@@ -32,27 +32,28 @@ Endpoint: `GET {WORKER_URL}/traffic` (JSON, CORS für edhn.de, Framer-Vorschau-D
 - „In der Luft“ gilt: aglM > 50 oder speedKmh > 40.
 - Pflicht-Hinweis auf der Seite: „Daten: Open Glider Network (ODbL)“ mit Link https://www.glidernet.org
 
-## Verlauf für den Zeitraffer: `GET {WORKER_URL}/history?minutes=1440&step=10`
+## Verlauf für den Zeitraffer
 
 Nur verfügbar, wenn der Worker eine D1-Bindung `DB` hat (sonst 404, die Website blendet den Zeitraffer dann aus).
 
+### `GET {WORKER_URL}/history/index`
 ```json
-{
-  "from": "2026-11-27T15:00:00.000Z",
-  "to": "2026-11-28T15:00:00.000Z",
-  "step": 10,
-  "tracks": [
-    { "id": "a1b2c3d4", "category": "glider", "reg": "D-1621", "cn": "21", "model": "ASK 21",
-      "pts": [[3600, 54.10123, 9.88111, 820], [3610, 54.10201, 9.88302, 826]] }
-  ],
-  "source": "Open Glider Network (ODbL)"
-}
+{ "now": 1795880000, "oldest": 1795793780, "minutes": [[1795870000, 3], [1795870060, 4]], "source": "Open Glider Network (ODbL)" }
 ```
+- `minutes`: `[Minutenbeginn in Unix-Sekunden, Zahl der Flugzeuge in der Luft]`, nur Minuten mit Daten.
 
-- `pts`: `[Sekunden seit from, Breite, Länge, Höhe MSL in m]`, Abstand mindestens `step` Sekunden.
-- `minutes`: 10 bis 1440. Nie älter als 24 h (OGN-Regel), ältere Daten werden jede Minute gelöscht.
-- Privatsphäre wie bei `/traffic`: Stealth/No-Track/DDB `tracked=N` werden nie gespeichert, `identified=N` ohne Kennung.
-- Antwort ist 60 s cachebar.
+### `GET {WORKER_URL}/history?from=<Unix-s>&to=<Unix-s>`
+```json
+{ "from": 1795866400, "to": 1795880000,
+  "rows": [ { "t0": 1795870000, "a": [ { "i": "a1b2c3d4", "c": "glider", "r": "D-1621", "n": "21", "m": "ASK 21",
+            "p": [[3, 5410123, 988111, 820], [8, 5410201, 988302, 826]] } ] } ],
+  "source": "Open Glider Network (ODbL)" }
+```
+- Fenster höchstens 4 h und nie älter als 24 h (minus 3 min Sicherheitsabstand); der Worker beschneidet die Anfrage.
+- `rows`: eine Zeile pro Minute; `a[].p`: `[Sekunden ab t0, Breite·1e5, Länge·1e5, Höhe MSL in m]`, etwa alle 5 s.
+- `i`: anonyme ID (HMAC mit geheimem Schlüssel, wechselt täglich um 0 Uhr UTC), `c`: Kategorie, `r`/`n`/`m`: Kennzeichen, Wettbewerbskennzeichen, Typ (nur wenn identifiziert).
+- Privatsphäre wie bei `/traffic`: Stealth/No-Track/DDB `tracked=N` werden nie gespeichert, `identified=N` ohne Kennung, unbekannter DDB-Status (DDB nicht erreichbar) wird nicht gespeichert.
+- Antworten sind 30 bis 60 s cachebar. Die Website setzt die Spuren selbst zusammen.
 
 ## Wetter am Platz: `GET {WORKER_URL}/weather`
 

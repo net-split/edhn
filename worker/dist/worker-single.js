@@ -80,13 +80,19 @@ function round(v, d) {
 // src/history.js
 import { connect } from "cloudflare:sockets";
 var DAY_S = 24 * 3600;
-var SCHEMA = "CREATE TABLE IF NOT EXISTS minutes (ts INTEGER PRIMARY KEY, data TEXT NOT NULL)";
+var MARGIN_S = 180;
+var MAX_WINDOW_S = 4 * 3600;
+var SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS minutes (ts INTEGER PRIMARY KEY, air INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+];
 var schemaReady = false;
 async function ensureSchema(db) {
   if (schemaReady) return;
-  await db.prepare(SCHEMA).run();
+  await db.batch(SCHEMA.map((s) => db.prepare(s)));
   schemaReady = true;
 }
+var oldestAllowedS = (nowMs = Date.now()) => Math.floor(nowMs / 1e3) - DAY_S + MARGIN_S;
 var sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 async function readAprsSampled(cfg, readMs, sampleMs) {
   const socket = connect({ hostname: cfg.APRS_HOST, port: +cfg.APRS_PORT });
@@ -106,22 +112,26 @@ async function readAprsSampled(cfg, readMs, sampleMs) {
       const r = await Promise.race([reader.read(), sleep(deadline - Date.now()).then(() => ({ timeout: true }))]);
       if (r.timeout || r.done) break;
       buf += decoder.decode(r.value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop();
-      for (const line of lines) {
-        if (line.charCodeAt(0) === 35) continue;
-        const gt = line.indexOf(">");
-        if (gt < 3) continue;
-        const sender = line.slice(0, gt);
+      let start = 0;
+      let nl;
+      while ((nl = buf.indexOf("\n", start)) >= 0) {
+        const s = start;
+        start = nl + 1;
+        if (buf.charCodeAt(s) === 35) continue;
+        const gt = buf.indexOf(">", s);
+        if (gt < 0 || gt > nl || gt - s < 3) continue;
+        const sender = buf.slice(s, gt);
         const now = Date.now();
         const last = lastParsed.get(sender);
         if (last !== void 0 && now - last < sampleMs - 250) continue;
+        const line = buf.slice(s, nl);
         if (line.indexOf(" id") < 0) continue;
         const b = parseBeacon(line.replace(/\r$/, ""), now);
         if (!b) continue;
         lastParsed.set(sender, now);
         out.push(b);
       }
+      buf = buf.slice(start);
     }
   } finally {
     try {
@@ -139,10 +149,14 @@ async function readAprsSampled(cfg, readMs, sampleMs) {
   }
   return out;
 }
+async function purgeOld(db, nowMs = Date.now()) {
+  await db.prepare("DELETE FROM minutes WHERE ts < ?").bind(oldestAllowedS(nowMs)).run();
+}
 async function collectMinute(scheduledTimeMs, cfg, env, deps) {
   const db = env.DB;
   if (!db) return { skipped: "no DB binding" };
   await ensureSchema(db);
+  await purgeOld(db);
   const readMs = +cfg.HISTORY_READ_MS;
   const sampleMs = +cfg.HISTORY_SAMPLE_S * 1e3;
   const beacons = await readAprsSampled(cfg, readMs, sampleMs);
@@ -159,19 +173,23 @@ async function collectMinute(scheduledTimeMs, cfg, env, deps) {
   }
   const ddb = await deps.lookupDdb([...byDev.values()].map((d) => d.beacon), caches.default);
   const minuteS = Math.floor(scheduledTimeMs / 6e4) * 60;
+  const elev = +cfg.ELEV_M;
   const aircraft = [];
+  let air = 0;
   for (const [key, d] of byDev) {
     const b = d.beacon;
     const entry = b.ddbType ? ddb.get(`${b.ddbType}${b.address}`) : null;
+    if (b.ddbType && !entry) continue;
     if (entry && entry.tracked === "N") continue;
-    const identified = entry && entry.identified !== "N";
+    const identified = entry && !entry.notFound && entry.identified !== "N";
     const type = b.aircraftType || entry && entry.aircraft_type || 0;
     const category = b.aircraftType ? b.category : deps.categoryFromType(type);
     if (category === "static") continue;
-    const fixes = d.fixes.filter((f) => Math.abs(f.ts / 1e3 - minuteS) < 300).sort((x, y) => x.ts - y.ts).map((f) => [Math.round(f.ts / 1e3) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
+    const fixes = d.fixes.filter((f) => f.ts / 1e3 - minuteS > -60 && f.ts / 1e3 - minuteS < 120).sort((x, y) => x.ts - y.ts).map((f) => [Math.round(f.ts / 1e3) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
     if (!fixes.length) continue;
+    if (d.fixes.some((f) => f.altM - elev > 60 || (f.speedKmh ?? 0) > 40)) air++;
     aircraft.push({
-      i: await deps.anonId(key, cfg.ID_SALT),
+      i: await deps.anonId(key, minuteS * 1e3),
       c: category,
       r: identified ? deps.clean(entry.registration) : null,
       n: identified ? deps.clean(entry.cn) : null,
@@ -179,73 +197,35 @@ async function collectMinute(scheduledTimeMs, cfg, env, deps) {
       p: fixes
     });
   }
-  const cutoff = Math.floor(Date.now() / 1e3) - DAY_S;
-  const stmts = [db.prepare("DELETE FROM minutes WHERE ts < ?").bind(cutoff)];
   if (aircraft.length) {
-    stmts.unshift(db.prepare("INSERT OR REPLACE INTO minutes (ts, data) VALUES (?, ?)").bind(minuteS, JSON.stringify({ t0: minuteS, a: aircraft })));
+    await db.prepare("INSERT OR REPLACE INTO minutes (ts, air, data) VALUES (?, ?, ?)").bind(minuteS, air, JSON.stringify({ t0: minuteS, a: aircraft })).run();
   }
-  await db.batch(stmts);
-  return { minute: minuteS, aircraft: aircraft.length, beacons: beacons.length };
+  return { minute: minuteS, aircraft: aircraft.length, air, beacons: beacons.length };
 }
-async function historyResponse(url, cfg, env) {
-  const db = env.DB;
-  if (!db) return { status: 404, body: { error: "Kein Verlauf konfiguriert" } };
-  await ensureSchema(db);
-  const minutes = Math.min(1440, Math.max(10, Math.round(+url.searchParams.get("minutes") || 240)));
-  let step = Math.min(60, Math.max(5, Math.round(+url.searchParams.get("step") || 10)));
+async function historyIndexBody(env) {
+  await ensureSchema(env.DB);
   const nowS = Math.floor(Date.now() / 1e3);
-  const fromS = Math.max(nowS - minutes * 60, nowS - DAY_S);
-  const { results } = await db.prepare("SELECT ts, data FROM minutes WHERE ts >= ? ORDER BY ts").bind(fromS - 60).all();
-  const tracks = /* @__PURE__ */ new Map();
-  let total = 0;
-  for (const row of results || []) {
-    let data;
-    try {
-      data = JSON.parse(row.data);
-    } catch {
-      continue;
-    }
-    for (const a of data.a || []) {
-      let t = tracks.get(a.i);
-      if (!t) tracks.set(a.i, t = { id: a.i, category: a.c, reg: a.r ?? null, cn: a.n ?? null, model: a.m ?? null, raw: [] });
-      if (a.r) {
-        t.reg = a.r;
-        t.cn = a.n ?? null;
-        t.model = a.m ?? null;
-      }
-      for (const p of a.p || []) {
-        const abs = data.t0 + p[0];
-        if (abs < fromS || abs > nowS + 60) continue;
-        t.raw.push([abs, p[1] / 1e5, p[2] / 1e5, p[3]]);
-        total++;
-      }
-    }
-  }
-  const MAX_POINTS = 6e4;
-  if (total / Math.max(1, step / 5) > MAX_POINTS) step = Math.min(60, Math.ceil(total * 5 / MAX_POINTS / 5) * 5);
-  const out = [];
-  for (const t of tracks.values()) {
-    t.raw.sort((x, y) => x[0] - y[0]);
-    const pts = [];
-    let last = -Infinity;
-    for (const p of t.raw) {
-      if (p[0] - last < step) continue;
-      last = p[0];
-      pts.push([p[0] - fromS, +p[1].toFixed(5), +p[2].toFixed(5), p[3]]);
-    }
-    if (pts.length < 2) continue;
-    out.push({ id: t.id, category: t.category, reg: t.reg, cn: t.cn, model: t.model, pts });
-  }
-  return {
-    status: 200,
-    body: {
-      from: new Date(fromS * 1e3).toISOString(),
-      to: new Date(nowS * 1e3).toISOString(),
-      step,
-      tracks: out,
-      source: "Open Glider Network (ODbL)"
-    }
-  };
+  const oldest = oldestAllowedS();
+  const { results } = await env.DB.prepare("SELECT ts, air FROM minutes WHERE ts >= ? ORDER BY ts").bind(oldest).all();
+  const mins = (results || []).map((r) => "[" + r.ts + "," + r.air + "]").join(",");
+  return `{"now":${nowS},"oldest":${oldest},"minutes":[${mins}],"source":"Open Glider Network (ODbL)"}`;
+}
+function historyWindow(url, nowMs = Date.now()) {
+  const nowS = Math.floor(nowMs / 1e3);
+  const oldest = oldestAllowedS(nowMs);
+  let to = Math.round(+url.searchParams.get("to") || nowS);
+  let from = Math.round(+url.searchParams.get("from") || 0);
+  if (!from) from = to - Math.min(MAX_WINDOW_S, Math.max(600, Math.round(+url.searchParams.get("minutes") || 240) * 60));
+  to = Math.min(Math.max(to, oldest), nowS);
+  from = Math.max(from, oldest, to - MAX_WINDOW_S);
+  from = Math.floor(from / 60) * 60;
+  return { from, to };
+}
+async function historyBody(env, win) {
+  await ensureSchema(env.DB);
+  const { results } = await env.DB.prepare("SELECT data FROM minutes WHERE ts >= ? AND ts <= ? ORDER BY ts").bind(win.from, win.to).all();
+  const rows = (results || []).map((r) => r.data).join(",");
+  return `{"from":${win.from},"to":${win.to},"rows":[${rows}],"source":"Open Glider Network (ODbL)"}`;
 }
 
 // src/weather.js
@@ -321,25 +301,26 @@ var worker_default = {
     if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers: cors });
     if (url.pathname === "/traffic") {
       try {
-        const snapshot = await getSnapshot(url, cfg, ctx);
+        const snapshot = await getSnapshot(url, cfg, ctx, env);
         return json(present(snapshot, cfg), cors);
       } catch (err) {
         return json({ error: "OGN gerade nicht erreichbar", detail: String(err).slice(0, 200), aircraft: [], source: SOURCE }, cors, 503);
       }
     }
-    if (url.pathname === "/history") {
+    if (url.pathname === "/history" || url.pathname === "/history/index") {
+      if (!env.DB) return json({ error: "Kein Verlauf konfiguriert", rows: [] }, cors, 404);
       try {
-        const cache = caches.default;
+        const isIndex = url.pathname === "/history/index";
+        const win = isIndex ? null : historyWindow(url);
         const minute = Math.floor(Date.now() / 6e4);
-        const key = new Request(`https://history-cache.edhn.invalid/${minute}?${url.searchParams}`);
+        const key = new Request(`https://history-cache.edhn.invalid/${isIndex ? "index" : win.from + "-" + win.to}/${minute}`);
+        const cache = caches.default;
         const hit = await cache.match(key);
-        let out = hit ? { status: 200, body: await hit.json() } : await historyResponse(url, cfg, env);
-        if (!hit && out.status === 200) {
-          ctx.waitUntil(cache.put(key, new Response(JSON.stringify(out.body), { headers: { "cache-control": "max-age=90" } })));
-        }
-        return json(out.body, cors, out.status, 60);
+        const body = hit ? await hit.text() : isIndex ? await historyIndexBody(env) : await historyBody(env, win);
+        if (!hit) ctx.waitUntil(cache.put(key, new Response(body, { headers: { "cache-control": "max-age=60" } })));
+        return new Response(body, { headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=30" } });
       } catch (err) {
-        return json({ error: "Verlauf gerade nicht verf\xFCgbar", detail: String(err).slice(0, 200), tracks: [] }, cors, 503);
+        return json({ error: "Verlauf gerade nicht verf\xFCgbar", detail: String(err).slice(0, 200), rows: [] }, cors, 503);
       }
     }
     if (url.pathname === "/weather") {
@@ -358,11 +339,11 @@ var worker_default = {
   async scheduled(event, env, ctx) {
     const cfg = { ...DEFAULTS, ...env };
     ctx.waitUntil(
-      collectMinute(event.scheduledTime || Date.now(), cfg, env, { lookupDdb, anonId, categoryFromType, clean }).then((r) => console.log("history", JSON.stringify(r))).catch((err) => console.log("history failed", String(err)))
+      loadIdKey(env, cfg).then(() => collectMinute(event.scheduledTime || Date.now(), cfg, env, { lookupDdb, anonId, categoryFromType, clean })).then((r) => console.log("history", JSON.stringify(r))).catch((err) => console.log("history failed", String(err)))
     );
   }
 };
-async function getSnapshot(url, cfg, ctx) {
+async function getSnapshot(url, cfg, ctx, env) {
   const cache = caches.default;
   const key = new Request(new URL("/__snapshot", url).toString());
   const hit = await cache.match(key);
@@ -370,14 +351,15 @@ async function getSnapshot(url, cfg, ctx) {
   const ageS = prev ? (Date.now() - prev.builtAt) / 1e3 : Infinity;
   if (prev && ageS < +cfg.FRESH_S) return prev;
   if (prev && ageS < +cfg.STALE_S) {
-    ctx.waitUntil(refresh(prev, cfg, cache, key).catch(() => {
+    ctx.waitUntil(refresh(prev, cfg, cache, key, env).catch(() => {
     }));
     return prev;
   }
-  return refresh(prev, cfg, cache, key);
+  return refresh(prev, cfg, cache, key, env);
 }
-async function refresh(prev, cfg, cache, key) {
+async function refresh(prev, cfg, cache, key, env) {
   const now = Date.now();
+  await loadIdKey(env, cfg);
   const beacons = await readAprs(cfg);
   const latest = /* @__PURE__ */ new Map();
   for (const b of beacons) {
@@ -390,11 +372,12 @@ async function refresh(prev, cfg, cache, key) {
   const fresh = [];
   for (const b of latest.values()) {
     const entry = b.ddbType ? ddb.get(`${b.ddbType}${b.address}`) : null;
+    if (b.ddbType && !entry) continue;
     if (entry && entry.tracked === "N") continue;
-    const identified = entry && entry.identified !== "N";
+    const identified = entry && !entry.notFound && entry.identified !== "N";
     const type = b.aircraftType || entry && entry.aircraft_type || 0;
     fresh.push({
-      id: await anonId(`${b.addressType}:${b.address}`, cfg.ID_SALT),
+      id: await anonId(`${b.addressType}:${b.address}`, b.ts),
       category: b.aircraftType ? b.category : categoryFromType(type),
       lat: b.lat,
       lon: b.lon,
@@ -473,43 +456,92 @@ async function readAprs(cfg) {
   }
   return out;
 }
+var DDB_INDEX = () => new Request("https://ddb-cache.edhn.invalid/index-v2");
+var DDB_FOUND_TTL_MS = DDB_TTL_S * 1e3;
+var DDB_NOTFOUND_TTL_MS = 3600 * 1e3;
+var DDB_MAX_CHUNKS = 3;
 async function lookupDdb(beacons, cache) {
+  const now = Date.now();
+  let index = {};
+  try {
+    const hit = await cache.match(DDB_INDEX());
+    if (hit) index = await hit.json() || {};
+  } catch {
+    index = {};
+  }
   const result = /* @__PURE__ */ new Map();
-  const missing = [];
+  const missing = /* @__PURE__ */ new Map();
   for (const b of beacons) {
     if (!b.ddbType) continue;
     const k = `${b.ddbType}${b.address}`;
-    if (result.has(k)) continue;
-    const hit = await cache.match(ddbKey(k));
-    if (hit) result.set(k, await hit.json());
-    else missing.push(b);
+    const rec = index[k];
+    const ttl = rec && rec.e ? DDB_FOUND_TTL_MS : DDB_NOTFOUND_TTL_MS;
+    if (rec && now - rec.t < ttl) result.set(k, rec.e || { notFound: true });
+    else missing.set(b.address, b);
   }
-  if (missing.length) {
-    const ids = [...new Set(missing.map((b) => b.address))];
-    for (let i = 0; i < ids.length; i += 50) {
-      const chunk = ids.slice(i, i + 50);
+  let changed = false;
+  const ids = [...missing.keys()];
+  for (let i = 0; i < ids.length && i / 50 < DDB_MAX_CHUNKS; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    let devices;
+    try {
       const res = await fetch(DDB_URL + chunk.join(","), { cf: { cacheTtl: 600 } });
-      const data = res.ok ? await res.json() : { devices: [] };
-      const found = new Map(data.devices.map((d) => [`${d.device_type}${d.device_id.toUpperCase()}`, d]));
-      for (const b of missing.filter((m) => chunk.includes(m.address))) {
-        const k = `${b.ddbType}${b.address}`;
-        const entry = found.get(k) || { notFound: true };
-        result.set(k, entry);
-        await cache.put(ddbKey(k), new Response(JSON.stringify(entry), { headers: { "cache-control": `max-age=${DDB_TTL_S}` } }));
-      }
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (!data || !Array.isArray(data.devices)) continue;
+      devices = data.devices;
+    } catch {
+      continue;
     }
+    const found = new Map(devices.map((d) => [`${d.device_type}${String(d.device_id).toUpperCase()}`, d]));
+    for (const addr of chunk) {
+      const b = missing.get(addr);
+      const k = `${b.ddbType}${b.address}`;
+      const d = found.get(k);
+      const e = d ? { tracked: d.tracked, identified: d.identified, registration: d.registration, cn: d.cn, aircraft_model: d.aircraft_model, aircraft_type: d.aircraft_type } : null;
+      index[k] = { e, t: now };
+      result.set(k, e || { notFound: true });
+      changed = true;
+    }
+  }
+  if (changed) {
+    for (const k of Object.keys(index)) if (now - index[k].t > DDB_FOUND_TTL_MS) delete index[k];
+    await cache.put(DDB_INDEX(), new Response(JSON.stringify(index), { headers: { "cache-control": `max-age=${DDB_TTL_S}` } }));
   }
   return result;
 }
-var ddbKey = (k) => new Request(`https://ddb-cache.edhn.invalid/${k}`);
 var CATS = ["unknown", "glider", "towplane", "helicopter", "parachute", "dropplane", "hangglider", "paraglider", "powered", "jet", "ufo", "balloon", "airship", "uav", "unknown", "static"];
 var categoryFromType = (t) => CATS[t] ?? "unknown";
 var clean = (s) => s && String(s).trim() ? String(s).trim() : null;
 var sleep2 = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
-async function anonId(raw, salt) {
-  const data = new TextEncoder().encode(`${salt}:${raw}`);
-  const hash = await crypto.subtle.digest("SHA-256", data);
-  return [...new Uint8Array(hash).slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
+var idKey = null;
+var idKeySource = "";
+async function loadIdKey(env, cfg) {
+  if (idKey) return;
+  let secret = env && env.ID_SECRET ? String(env.ID_SECRET) : "";
+  if (!secret && env && env.DB) {
+    try {
+      await ensureSchema(env.DB);
+      const fresh = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      await env.DB.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('id_secret', ?)").bind(fresh).run();
+      const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'id_secret'").all();
+      secret = row.results && row.results[0] ? row.results[0].value : "";
+      idKeySource = "d1";
+    } catch {
+      secret = "";
+    }
+  }
+  if (!secret) {
+    secret = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    idKeySource = "isolate";
+  }
+  idKey = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret + ":" + (cfg.ID_SALT || "")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+}
+async function anonId(raw, tsMs = Date.now()) {
+  if (!idKey) idKey = await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const day = new Date(tsMs).toISOString().slice(0, 10);
+  const sig = await crypto.subtle.sign("HMAC", idKey, new TextEncoder().encode(day + "|" + raw));
+  return [...new Uint8Array(sig).slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 function corsHeaders(request, cfg) {
   const origin = request.headers.get("Origin") || "";

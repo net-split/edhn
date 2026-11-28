@@ -11,7 +11,7 @@
 
 import { connect } from "cloudflare:sockets";
 import { parseBeacon } from "./parse.js";
-import { collectMinute, historyResponse } from "./history.js";
+import { collectMinute, ensureSchema, historyBody, historyIndexBody, historyWindow } from "./history.js";
 import { getWeather, WEATHER_SOURCE } from "./weather.js";
 
 const DEFAULTS = {
@@ -46,25 +46,26 @@ export default {
 
     if (url.pathname === "/traffic") {
       try {
-        const snapshot = await getSnapshot(url, cfg, ctx);
+        const snapshot = await getSnapshot(url, cfg, ctx, env);
         return json(present(snapshot, cfg), cors);
       } catch (err) {
         return json({ error: "OGN gerade nicht erreichbar", detail: String(err).slice(0, 200), aircraft: [], source: SOURCE }, cors, 503);
       }
     }
-    if (url.pathname === "/history") {
+    if (url.pathname === "/history" || url.pathname === "/history/index") {
+      if (!env.DB) return json({ error: "Kein Verlauf konfiguriert", rows: [] }, cors, 404);
       try {
-        const cache = caches.default;
+        const isIndex = url.pathname === "/history/index";
+        const win = isIndex ? null : historyWindow(url);
         const minute = Math.floor(Date.now() / 60000);
-        const key = new Request(`https://history-cache.edhn.invalid/${minute}?${url.searchParams}`);
+        const key = new Request(`https://history-cache.edhn.invalid/${isIndex ? "index" : win.from + "-" + win.to}/${minute}`);
+        const cache = caches.default;
         const hit = await cache.match(key);
-        let out = hit ? { status: 200, body: await hit.json() } : await historyResponse(url, cfg, env);
-        if (!hit && out.status === 200) {
-          ctx.waitUntil(cache.put(key, new Response(JSON.stringify(out.body), { headers: { "cache-control": "max-age=90" } })));
-        }
-        return json(out.body, cors, out.status, 60);
+        const body = hit ? await hit.text() : isIndex ? await historyIndexBody(env) : await historyBody(env, win);
+        if (!hit) ctx.waitUntil(cache.put(key, new Response(body, { headers: { "cache-control": "max-age=60" } })));
+        return new Response(body, { headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=30" } });
       } catch (err) {
-        return json({ error: "Verlauf gerade nicht verfügbar", detail: String(err).slice(0, 200), tracks: [] }, cors, 503);
+        return json({ error: "Verlauf gerade nicht verfügbar", detail: String(err).slice(0, 200), rows: [] }, cors, 503);
       }
     }
     if (url.pathname === "/weather") {
@@ -84,7 +85,7 @@ export default {
   async scheduled(event, env, ctx) {
     const cfg = { ...DEFAULTS, ...env };
     ctx.waitUntil(
-      collectMinute(event.scheduledTime || Date.now(), cfg, env, { lookupDdb, anonId, categoryFromType, clean })
+      loadIdKey(env, cfg).then(() => collectMinute(event.scheduledTime || Date.now(), cfg, env, { lookupDdb, anonId, categoryFromType, clean }))
         .then((r) => console.log("history", JSON.stringify(r)))
         .catch((err) => console.log("history failed", String(err)))
     );
@@ -93,7 +94,7 @@ export default {
 
 // ---------- Snapshot mit Edge-Cache (stale-while-revalidate) ----------
 
-async function getSnapshot(url, cfg, ctx) {
+async function getSnapshot(url, cfg, ctx, env) {
   const cache = caches.default;
   const key = new Request(new URL("/__snapshot", url).toString());
   const hit = await cache.match(key);
@@ -102,14 +103,15 @@ async function getSnapshot(url, cfg, ctx) {
 
   if (prev && ageS < +cfg.FRESH_S) return prev;
   if (prev && ageS < +cfg.STALE_S) {
-    ctx.waitUntil(refresh(prev, cfg, cache, key).catch(() => {}));
+    ctx.waitUntil(refresh(prev, cfg, cache, key, env).catch(() => {}));
     return prev;
   }
-  return refresh(prev, cfg, cache, key);
+  return refresh(prev, cfg, cache, key, env);
 }
 
-async function refresh(prev, cfg, cache, key) {
+async function refresh(prev, cfg, cache, key, env) {
   const now = Date.now();
+  await loadIdKey(env, cfg);
   const beacons = await readAprs(cfg);
 
   // Neueste Meldung pro Gerät, Stealth/No-Track sofort verwerfen
@@ -125,11 +127,12 @@ async function refresh(prev, cfg, cache, key) {
   const fresh = [];
   for (const b of latest.values()) {
     const entry = b.ddbType ? ddb.get(`${b.ddbType}${b.address}`) : null;
+    if (b.ddbType && !entry) continue; // DDB gerade nicht erreichbar: im Zweifel nicht zeigen
     if (entry && entry.tracked === "N") continue; // Halter will nicht verfolgt werden
-    const identified = entry && entry.identified !== "N";
+    const identified = entry && !entry.notFound && entry.identified !== "N";
     const type = b.aircraftType || (entry && entry.aircraft_type) || 0;
     fresh.push({
-      id: await anonId(`${b.addressType}:${b.address}`, cfg.ID_SALT),
+      id: await anonId(`${b.addressType}:${b.address}`, b.ts),
       category: b.aircraftType ? b.category : categoryFromType(type),
       lat: b.lat, lon: b.lon,
       altM: b.altM,
@@ -207,38 +210,68 @@ async function readAprs(cfg) {
   return out;
 }
 
-// ---------- OGN-Gerätedatenbank (nur die gesehenen Geräte, 6 h gecacht) ----------
+// ---------- OGN-Gerätedatenbank (nur die gesehenen Geräte, gebündelt gecacht) ----------
+// Ein einziger Cache-Eintrag für alle bekannten Geräte hält die Zahl der Cache-Zugriffe pro
+// Lauf konstant (Free-Plan: 50 Subrequests). Fehlgeschlagene Abfragen werden nicht gemerkt;
+// Geräte ohne bekannten DDB-Status fehlen im Ergebnis und werden von den Aufrufern verworfen.
+
+const DDB_INDEX = () => new Request("https://ddb-cache.edhn.invalid/index-v2");
+const DDB_FOUND_TTL_MS = DDB_TTL_S * 1000;
+const DDB_NOTFOUND_TTL_MS = 3600 * 1000;
+const DDB_MAX_CHUNKS = 3;
 
 async function lookupDdb(beacons, cache) {
+  const now = Date.now();
+  let index = {};
+  try {
+    const hit = await cache.match(DDB_INDEX());
+    if (hit) index = (await hit.json()) || {};
+  } catch {
+    index = {};
+  }
   const result = new Map();
-  const missing = [];
+  const missing = new Map();
   for (const b of beacons) {
     if (!b.ddbType) continue;
     const k = `${b.ddbType}${b.address}`;
-    if (result.has(k)) continue;
-    const hit = await cache.match(ddbKey(k));
-    if (hit) result.set(k, await hit.json());
-    else missing.push(b);
+    const rec = index[k];
+    const ttl = rec && rec.e ? DDB_FOUND_TTL_MS : DDB_NOTFOUND_TTL_MS;
+    if (rec && now - rec.t < ttl) result.set(k, rec.e || { notFound: true });
+    else missing.set(b.address, b);
   }
-  if (missing.length) {
-    const ids = [...new Set(missing.map((b) => b.address))];
-    for (let i = 0; i < ids.length; i += 50) {
-      const chunk = ids.slice(i, i + 50);
+  let changed = false;
+  const ids = [...missing.keys()];
+  for (let i = 0; i < ids.length && i / 50 < DDB_MAX_CHUNKS; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    let devices;
+    try {
       const res = await fetch(DDB_URL + chunk.join(","), { cf: { cacheTtl: 600 } });
-      const data = res.ok ? await res.json() : { devices: [] };
-      const found = new Map(data.devices.map((d) => [`${d.device_type}${d.device_id.toUpperCase()}`, d]));
-      for (const b of missing.filter((m) => chunk.includes(m.address))) {
-        const k = `${b.ddbType}${b.address}`;
-        const entry = found.get(k) || { notFound: true };
-        result.set(k, entry);
-        await cache.put(ddbKey(k), new Response(JSON.stringify(entry), { headers: { "cache-control": `max-age=${DDB_TTL_S}` } }));
-      }
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (!data || !Array.isArray(data.devices)) continue;
+      devices = data.devices;
+    } catch {
+      continue; // Status bleibt unbekannt
     }
+    const found = new Map(devices.map((d) => [`${d.device_type}${String(d.device_id).toUpperCase()}`, d]));
+    for (const addr of chunk) {
+      const b = missing.get(addr);
+      const k = `${b.ddbType}${b.address}`;
+      const d = found.get(k);
+      const e = d
+        ? { tracked: d.tracked, identified: d.identified, registration: d.registration, cn: d.cn, aircraft_model: d.aircraft_model, aircraft_type: d.aircraft_type }
+        : null;
+      index[k] = { e, t: now };
+      result.set(k, e || { notFound: true });
+      changed = true;
+    }
+  }
+  if (changed) {
+    for (const k of Object.keys(index)) if (now - index[k].t > DDB_FOUND_TTL_MS) delete index[k];
+    await cache.put(DDB_INDEX(), new Response(JSON.stringify(index), { headers: { "cache-control": `max-age=${DDB_TTL_S}` } }));
   }
   return result;
 }
-
-const ddbKey = (k) => new Request(`https://ddb-cache.edhn.invalid/${k}`);
 
 // ---------- Hilfsfunktionen ----------
 
@@ -247,10 +280,40 @@ const categoryFromType = (t) => CATS[t] ?? "unknown";
 const clean = (s) => (s && String(s).trim() ? String(s).trim() : null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
-async function anonId(raw, salt) {
-  const data = new TextEncoder().encode(`${salt}:${raw}`);
-  const hash = await crypto.subtle.digest("SHA-256", data);
-  return [...new Uint8Array(hash).slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
+// Anonyme IDs: HMAC-SHA-256 mit geheimem Schlüssel und Tagesdatum (UTC).
+// Der Schlüssel wird beim ersten Lauf zufällig erzeugt und in D1 (Tabelle meta) abgelegt;
+// ohne D1 dient die Umgebungsvariable ID_SECRET (als Secret anlegen) bzw. ein Schlüssel pro Isolate.
+let idKey = null;
+let idKeySource = "";
+
+async function loadIdKey(env, cfg) {
+  if (idKey) return;
+  let secret = env && env.ID_SECRET ? String(env.ID_SECRET) : "";
+  if (!secret && env && env.DB) {
+    try {
+      await ensureSchema(env.DB);
+      const fresh = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      await env.DB.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('id_secret', ?)").bind(fresh).run();
+      const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'id_secret'").all();
+      secret = row.results && row.results[0] ? row.results[0].value : "";
+      idKeySource = "d1";
+    } catch {
+      secret = "";
+    }
+  }
+  if (!secret) {
+    // Notlösung: zufälliger Schlüssel pro Isolate (IDs dann nur kurz stabil, aber nicht umkehrbar)
+    secret = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    idKeySource = "isolate";
+  }
+  idKey = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret + ":" + (cfg.ID_SALT || "")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+}
+
+async function anonId(raw, tsMs = Date.now()) {
+  if (!idKey) idKey = await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const day = new Date(tsMs).toISOString().slice(0, 10);
+  const sig = await crypto.subtle.sign("HMAC", idKey, new TextEncoder().encode(day + "|" + raw));
+  return [...new Uint8Array(sig).slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function corsHeaders(request, cfg) {

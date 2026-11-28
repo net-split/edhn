@@ -1,29 +1,42 @@
 // Verlauf der letzten 24 Stunden für den Zeitraffer auf der Website.
 //
 // Ein Cron läuft jede Minute, liest ca. 50 s lang den OGN-APRS-Strom und speichert
-// pro Flugzeug höchstens alle 5 s eine Position in D1 (eine Zeile pro Minute).
+// pro Flugzeug höchstens alle HISTORY_SAMPLE_S Sekunden eine Position in D1
+// (eine Zeile pro Minute, bereits im Auslieferungsformat).
 // Regeln der OGN: Privatsphäre wie beim Live-Endpunkt (Stealth/No-Track/DDB tracked=N
-// fliegen raus, identified=N ohne Kennung), nichts älter als 24 h wird gespeichert
-// oder ausgeliefert.
+// fliegen raus, identified=N ohne Kennung, unbekannter DDB-Status = nicht speichern),
+// nichts älter als 24 h wird gespeichert oder ausgeliefert.
+//
+// CPU-Budget (Free-Plan 10 ms): Der Cron wertet pro Absender nur jede n-te Zeile aus,
+// /history liefert die gespeicherten Zeilen unverändert aneinandergehängt aus,
+// das Zusammensetzen der Spuren macht der Browser.
 
 import { connect } from "cloudflare:sockets";
 import { parseBeacon } from "./parse.js";
 
-const DAY_S = 24 * 3600;
-const SCHEMA = "CREATE TABLE IF NOT EXISTS minutes (ts INTEGER PRIMARY KEY, data TEXT NOT NULL)";
+export const DAY_S = 24 * 3600;
+const MARGIN_S = 180; // Sicherheitsabstand zur 24-h-Grenze (Cache-Laufzeiten)
+export const MAX_WINDOW_S = 4 * 3600;
+const SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS minutes (ts INTEGER PRIMARY KEY, air INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+];
 let schemaReady = false;
 
-async function ensureSchema(db) {
+export async function ensureSchema(db) {
   if (schemaReady) return;
-  await db.prepare(SCHEMA).run();
+  await db.batch(SCHEMA.map((s) => db.prepare(s)));
   schemaReady = true;
 }
+
+/** Ältestes erlaubtes Datum (Sekunden): alles davor wird gelöscht und nie ausgeliefert. */
+export const oldestAllowedS = (nowMs = Date.now()) => Math.floor(nowMs / 1000) - DAY_S + MARGIN_S;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
 /**
  * Liest den APRS-Strom sparsam: pro Absender wird höchstens alle sampleMs eine Zeile
- * vollständig ausgewertet. Das hält die CPU-Zeit klein (Free-Plan: 10 ms pro Cron-Lauf).
+ * vollständig ausgewertet, alle anderen Zeilen kosten nur ein indexOf und einen Map-Zugriff.
  */
 export async function readAprsSampled(cfg, readMs, sampleMs) {
   const socket = connect({ hostname: cfg.APRS_HOST, port: +cfg.APRS_PORT });
@@ -42,22 +55,26 @@ export async function readAprsSampled(cfg, readMs, sampleMs) {
       const r = await Promise.race([reader.read(), sleep(deadline - Date.now()).then(() => ({ timeout: true }))]);
       if (r.timeout || r.done) break;
       buf += decoder.decode(r.value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop();
-      for (const line of lines) {
-        if (line.charCodeAt(0) === 35) continue; // "#"
-        const gt = line.indexOf(">");
-        if (gt < 3) continue;
-        const sender = line.slice(0, gt);
+      let start = 0;
+      let nl;
+      while ((nl = buf.indexOf("\n", start)) >= 0) {
+        const s = start;
+        start = nl + 1;
+        if (buf.charCodeAt(s) === 35) continue; // "#"
+        const gt = buf.indexOf(">", s);
+        if (gt < 0 || gt > nl || gt - s < 3) continue;
+        const sender = buf.slice(s, gt);
         const now = Date.now();
         const last = lastParsed.get(sender);
         if (last !== undefined && now - last < sampleMs - 250) continue;
+        const line = buf.slice(s, nl);
         if (line.indexOf(" id") < 0) continue;
         const b = parseBeacon(line.replace(/\r$/, ""), now);
         if (!b) continue;
         lastParsed.set(sender, now);
         out.push(b);
       }
+      buf = buf.slice(start);
     }
   } finally {
     try { reader.releaseLock(); } catch {}
@@ -67,19 +84,25 @@ export async function readAprsSampled(cfg, readMs, sampleMs) {
   return out;
 }
 
+/** Löscht alles, was älter als erlaubt ist. Läuft bei jedem Cron zuerst und unabhängig. */
+export async function purgeOld(db, nowMs = Date.now()) {
+  await db.prepare("DELETE FROM minutes WHERE ts < ?").bind(oldestAllowedS(nowMs)).run();
+}
+
 /**
- * Cron-Lauf: sammeln, filtern, als eine Zeile in D1 schreiben, Altes löschen.
+ * Cron-Lauf: alte Daten löschen, sammeln, filtern, als eine Zeile in D1 schreiben.
  * deps: { lookupDdb, anonId, categoryFromType, clean } aus worker.js
  */
 export async function collectMinute(scheduledTimeMs, cfg, env, deps) {
   const db = env.DB;
   if (!db) return { skipped: "no DB binding" };
   await ensureSchema(db);
+  await purgeOld(db);
   const readMs = +cfg.HISTORY_READ_MS;
   const sampleMs = +cfg.HISTORY_SAMPLE_S * 1000;
   const beacons = await readAprsSampled(cfg, readMs, sampleMs);
 
-  // Pro Gerät die Meldungen sammeln, Stealth/No-Track verwerfen, je Zeitstempel nur eine
+  // Pro Gerät die Meldungen sammeln, Stealth/No-Track verwerfen
   const byDev = new Map();
   for (const b of beacons) {
     if (b.stealth || b.noTrack) continue;
@@ -94,22 +117,26 @@ export async function collectMinute(scheduledTimeMs, cfg, env, deps) {
 
   const ddb = await deps.lookupDdb([...byDev.values()].map((d) => d.beacon), caches.default);
   const minuteS = Math.floor(scheduledTimeMs / 60000) * 60;
+  const elev = +cfg.ELEV_M;
   const aircraft = [];
+  let air = 0;
   for (const [key, d] of byDev) {
     const b = d.beacon;
     const entry = b.ddbType ? ddb.get(`${b.ddbType}${b.address}`) : null;
+    if (b.ddbType && !entry) continue; // DDB-Status unbekannt: lieber nicht speichern
     if (entry && entry.tracked === "N") continue;
-    const identified = entry && entry.identified !== "N";
+    const identified = entry && !entry.notFound && entry.identified !== "N";
     const type = b.aircraftType || (entry && entry.aircraft_type) || 0;
     const category = b.aircraftType ? b.category : deps.categoryFromType(type);
     if (category === "static") continue;
     const fixes = d.fixes
-      .filter((f) => Math.abs(f.ts / 1000 - minuteS) < 300)
+      .filter((f) => f.ts / 1000 - minuteS > -60 && f.ts / 1000 - minuteS < 120)
       .sort((x, y) => x.ts - y.ts)
       .map((f) => [Math.round(f.ts / 1000) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
     if (!fixes.length) continue;
+    if (d.fixes.some((f) => f.altM - elev > 60 || (f.speedKmh ?? 0) > 40)) air++;
     aircraft.push({
-      i: await deps.anonId(key, cfg.ID_SALT),
+      i: await deps.anonId(key, minuteS * 1000),
       c: category,
       r: identified ? deps.clean(entry.registration) : null,
       n: identified ? deps.clean(entry.cn) : null,
@@ -118,70 +145,52 @@ export async function collectMinute(scheduledTimeMs, cfg, env, deps) {
     });
   }
 
-  const cutoff = Math.floor(Date.now() / 1000) - DAY_S;
-  const stmts = [db.prepare("DELETE FROM minutes WHERE ts < ?").bind(cutoff)];
   if (aircraft.length) {
-    stmts.unshift(db.prepare("INSERT OR REPLACE INTO minutes (ts, data) VALUES (?, ?)").bind(minuteS, JSON.stringify({ t0: minuteS, a: aircraft })));
+    await db
+      .prepare("INSERT OR REPLACE INTO minutes (ts, air, data) VALUES (?, ?, ?)")
+      .bind(minuteS, air, JSON.stringify({ t0: minuteS, a: aircraft }))
+      .run();
   }
-  await db.batch(stmts);
-  return { minute: minuteS, aircraft: aircraft.length, beacons: beacons.length };
+  return { minute: minuteS, aircraft: aircraft.length, air, beacons: beacons.length };
 }
 
 /**
- * GET /history?minutes=1440&step=10
- * Antwort: { from, to, step, tracks: [{ id, category, reg, cn, model, pts: [[tRelS, lat, lon, altM], ...] }], source }
+ * GET /history/index -> { now, oldest, minutes: [[ts, air], ...] }
+ * Klein und billig: damit wählt die Website das Zeitfenster für den Zeitraffer.
  */
-export async function historyResponse(url, cfg, env) {
-  const db = env.DB;
-  if (!db) return { status: 404, body: { error: "Kein Verlauf konfiguriert" } };
-  await ensureSchema(db);
-  const minutes = Math.min(1440, Math.max(10, Math.round(+url.searchParams.get("minutes") || 240)));
-  let step = Math.min(60, Math.max(5, Math.round(+url.searchParams.get("step") || 10)));
+export async function historyIndexBody(env) {
+  await ensureSchema(env.DB);
   const nowS = Math.floor(Date.now() / 1000);
-  const fromS = Math.max(nowS - minutes * 60, nowS - DAY_S);
-  const { results } = await db.prepare("SELECT ts, data FROM minutes WHERE ts >= ? ORDER BY ts").bind(fromS - 60).all();
+  const oldest = oldestAllowedS();
+  const { results } = await env.DB.prepare("SELECT ts, air FROM minutes WHERE ts >= ? ORDER BY ts").bind(oldest).all();
+  const mins = (results || []).map((r) => "[" + r.ts + "," + r.air + "]").join(",");
+  return `{"now":${nowS},"oldest":${oldest},"minutes":[${mins}],"source":"Open Glider Network (ODbL)"}`;
+}
 
-  const tracks = new Map();
-  let total = 0;
-  for (const row of results || []) {
-    let data;
-    try { data = JSON.parse(row.data); } catch { continue; }
-    for (const a of data.a || []) {
-      let t = tracks.get(a.i);
-      if (!t) tracks.set(a.i, (t = { id: a.i, category: a.c, reg: a.r ?? null, cn: a.n ?? null, model: a.m ?? null, raw: [] }));
-      if (a.r) { t.reg = a.r; t.cn = a.n ?? null; t.model = a.m ?? null; }
-      for (const p of a.p || []) {
-        const abs = data.t0 + p[0];
-        if (abs < fromS || abs > nowS + 60) continue;
-        t.raw.push([abs, p[1] / 1e5, p[2] / 1e5, p[3]]);
-        total++;
-      }
-    }
-  }
-  // Größe begrenzen: bei sehr viel Verkehr gröber abtasten
-  const MAX_POINTS = 60000;
-  if (total / Math.max(1, step / 5) > MAX_POINTS) step = Math.min(60, Math.ceil((total * 5) / MAX_POINTS / 5) * 5);
-  const out = [];
-  for (const t of tracks.values()) {
-    t.raw.sort((x, y) => x[0] - y[0]);
-    const pts = [];
-    let last = -Infinity;
-    for (const p of t.raw) {
-      if (p[0] - last < step) continue;
-      last = p[0];
-      pts.push([p[0] - fromS, +p[1].toFixed(5), +p[2].toFixed(5), p[3]]);
-    }
-    if (pts.length < 2) continue;
-    out.push({ id: t.id, category: t.category, reg: t.reg, cn: t.cn, model: t.model, pts });
-  }
-  return {
-    status: 200,
-    body: {
-      from: new Date(fromS * 1000).toISOString(),
-      to: new Date(nowS * 1000).toISOString(),
-      step,
-      tracks: out,
-      source: "Open Glider Network (ODbL)",
-    },
-  };
+/** Fenster aus der Anfrage, auf erlaubte Grenzen beschnitten. */
+export function historyWindow(url, nowMs = Date.now()) {
+  const nowS = Math.floor(nowMs / 1000);
+  const oldest = oldestAllowedS(nowMs);
+  let to = Math.round(+url.searchParams.get("to") || nowS);
+  let from = Math.round(+url.searchParams.get("from") || 0);
+  if (!from) from = to - Math.min(MAX_WINDOW_S, Math.max(600, Math.round(+url.searchParams.get("minutes") || 240) * 60));
+  to = Math.min(Math.max(to, oldest), nowS);
+  from = Math.max(from, oldest, to - MAX_WINDOW_S);
+  from = Math.floor(from / 60) * 60;
+  return { from, to };
+}
+
+/**
+ * GET /history?from=<s>&to=<s> (höchstens 4 h, nie älter als 24 h)
+ * -> { from, to, rows: [{ t0, a: [{ i, c, r, n, m, p: [[dtS, latE5, lonE5, altM], ...] }] }], source }
+ * Die gespeicherten Zeilen werden unverändert aneinandergehängt (kein JSON-Parsen im Worker).
+ */
+export async function historyBody(env, win) {
+  await ensureSchema(env.DB);
+  const { results } = await env.DB
+    .prepare("SELECT data FROM minutes WHERE ts >= ? AND ts <= ? ORDER BY ts")
+    .bind(win.from, win.to)
+    .all();
+  const rows = (results || []).map((r) => r.data).join(",");
+  return `{"from":${win.from},"to":${win.to},"rows":[${rows}],"source":"Open Glider Network (ODbL)"}`;
 }

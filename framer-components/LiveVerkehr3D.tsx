@@ -20,10 +20,20 @@ const IMAGERY: Array<{ sizeKm: number; files: Record<string, string> }> = [
     { sizeKm: 20, files: { lo: "l1_lo.webp", md: "l1_md.webp", hi: "l1_hi.webp" } },
     { sizeKm: 4, files: { lo: "l2_lo.webp", md: "l2_lo.webp", hi: "l2_hi.webp" } },
 ]
-// Gehostete Dateien (Framer-Assets). Leer = Ebene fehlt, solange kein imageryBase gesetzt ist.
-const IMAGERY_ASSETS: Record<string, string> = {}
-const IMAGERY_CREDIT = "© GeoBasis-DE/LVermGeo SH/CC BY 4.0, Sentinel-2 cloudless 2016 by EOX (CC BY 4.0), bearbeitet"
-const IMAGERY_CREDIT_URL = "https://s2maps.eu"
+// Gehostete Dateien (Framer-Assets, CDN mit CORS). Mit imageryBase lässt sich ein anderer Ordner nutzen.
+const IMAGERY_ASSETS: Record<string, string> = {
+    "l0_hi.webp": "https://framerusercontent.com/images/zCAFR6LVUc1ihTBKe7Kg4DT7Vvo.webp",
+    "l0_lo.webp": "https://framerusercontent.com/images/ZRcDfNfLmARdbvecrdPI4yAWeMo.webp",
+    "l1_hi.webp": "https://framerusercontent.com/images/ckuog6GRJBIZ18gJnc2TESklZA.webp",
+    "l1_md.webp": "https://framerusercontent.com/images/WPV5F09Di3aMdXIpkJdp5ito.webp",
+    "l1_lo.webp": "https://framerusercontent.com/images/GbQc7ffQatTROX2FcgenJugp7k.webp",
+    "l2_hi.webp": "https://framerusercontent.com/images/rXYIB6QPCY77uBgfUj9cKtuYM.webp",
+    "l2_lo.webp": "https://framerusercontent.com/images/QojTwhlA50i1C1BPHHVl7gf9uUE.webp",
+}
+// Quellenvermerke laut Lizenz (CC BY 4.0); EOX verlangt online den Link auf s2maps.eu
+const IMAGERY_CREDIT = "© GeoBasis-DE/LVermGeo SH/CC BY 4.0"
+const IMAGERY_CREDIT_2 = "Sentinel-2 cloudless 2016 by EOX"
+const IMAGERY_CREDIT_2_URL = "https://s2maps.eu"
 
 const COLORS = {
     glider: "#1E78DC",
@@ -730,6 +740,56 @@ type Track = {
 type Thermal = { id: number; x: number; z: number; climb: number; top: number; last: number; born: number; members: Set<string>; mesh: any; parts: any; label: any; labelText: string; fade: number }
 
 
+// Letzte zusammenhängende Flugphase aus /history/index ([[Minute, Flugzeuge in der Luft], ...]),
+// Lücken bis 45 min gehören dazu, höchstens 4 h, nie älter als 24 h
+function pickSession(minutes: any): { start: number; end: number } | null {
+    if (!Array.isArray(minutes)) return null
+    const oldest = Date.now() / 1000 - 24 * 3600 + 300
+    const act = minutes.filter((m: any) => Array.isArray(m) && m[1] > 0 && m[0] >= oldest).map((m: any) => +m[0]).sort((x: number, y: number) => x - y)
+    if (!act.length) return null
+    let end = act[act.length - 1]
+    let start = end
+    for (let i = act.length - 2; i >= 0; i--) {
+        if (start - act[i] > 45 * 60) break
+        start = act[i]
+    }
+    start = Math.max(start, end - 4 * 3600 + 60, oldest)
+    end += 60
+    if (end - start < 5 * 60) return null
+    return { start: start * 1000, end: end * 1000 }
+}
+
+// Rohe Minutenzeilen aus /history zu Spuren je Flugzeug zusammensetzen
+function buildHistory(json: any): History | null {
+    if (!json || !Array.isArray(json.rows) || !(json.from > 0)) return null
+    const from = +json.from
+    const cut = Date.now() / 1000 - 24 * 3600 + 60
+    const map = new Map<string, HistoryTrack>()
+    for (const row of json.rows) {
+        if (!row || !Array.isArray(row.a)) continue
+        for (const a of row.a) {
+            if (!a || !Array.isArray(a.p) || a.c === "static") continue
+            let t = map.get(a.i)
+            if (!t) map.set(a.i, (t = { id: String(a.i), category: String(a.c || "unknown"), reg: a.r ?? null, cn: a.n ?? null, model: a.m ?? null, pts: [] }))
+            if (a.r) { t.reg = a.r; t.cn = a.n ?? null; t.model = a.m ?? null }
+            for (const p of a.p) {
+                const abs = row.t0 + p[0]
+                if (!(abs >= cut)) continue
+                t.pts.push([abs - from, p[1] / 1e5, p[2] / 1e5, p[3]])
+            }
+        }
+    }
+    const tracks: HistoryTrack[] = []
+    for (const t of map.values()) {
+        t.pts.sort((x, y) => x[0] - y[0])
+        t.pts = t.pts.filter((p, i) => i === 0 || p[0] > t.pts[i - 1][0])
+        if (t.pts.length > 1) tracks.push(t)
+    }
+    return { from: new Date(from * 1000).toISOString(), to: new Date((+json.to || from) * 1000).toISOString(), tracks }
+}
+
+const escapeHtml = (v: any) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" } as any)[c])
+
 /**
  * @framerSupportedLayoutWidth any-prefer-fixed
  * @framerSupportedLayoutHeight any-prefer-fixed
@@ -780,7 +840,11 @@ export default function LiveVerkehr3D(props: {
     const [follow, setFollow] = React.useState<{ id: string; title: string; sub: string } | null>(null)
     const [touring, setTouring] = React.useState(false)
     const [history, setHistory] = React.useState<History | null>(null)
-    const [replay, setReplay] = React.useState<{ on: boolean; playing: boolean; t: number; from: number; to: number; speed: number } | null>(null)
+    const [replay, setReplay] = React.useState<{ on: boolean; playing: boolean; from: number; to: number; speed: number } | null>(null)
+    const replayTRef = React.useRef(0)
+    const [replayClock, setReplayClock] = React.useState(0)
+    const [creditsOpen, setCreditsOpen] = React.useState(false)
+    const setReplayClockRef = React.useRef(setReplayClock)
     const [weather, setWeather] = React.useState<Weather | null>(null)
     const replayRef = React.useRef(replay)
     replayRef.current = replay
@@ -924,11 +988,12 @@ export default function LiveVerkehr3D(props: {
         // feinere Stufen erst, wenn die Kamera nah genug ist
         const refineImagery = (camDist: number, tgt: any) => {
             const r = Math.hypot(tgt.x, tgt.z)
+            const big = renderer.capabilities.maxTextureSize >= 4096
             if (camDist < 34 && r < 12) {
-                loadLayer(1, lowTier ? "md" : "hi")
+                loadLayer(1, lowTier || !big ? "md" : "hi")
                 loadLayer(2, "lo")
             }
-            if (!lowTier && camDist < 9 && r < 2.5) loadLayer(2, "hi")
+            if (!lowTier && big && camDist < 9 && r < 2.5) loadLayer(2, "hi")
         }
 
         // Beschriftungen am Boden
@@ -1052,11 +1117,16 @@ export default function LiveVerkehr3D(props: {
             stopAuto()
         }
         controls.addEventListener("start", onStart)
+        const clampPrev = new T.Vector3()
         const clampTarget = () => {
             const t = controls.target
+            clampPrev.copy(t)
+            const lim = R + 3
             const d = Math.hypot(t.x, t.z)
-            if (d > R) { t.x *= R / d; t.z *= R / d }
-            t.y = clamp(t.y, 0, 12)
+            if (d > lim) { t.x *= lim / d; t.z *= lim / d }
+            t.y = clamp(t.y, 0, yOf(optsRef.current.maxAgl) + 1)
+            // Kamera um dieselbe Korrektur verschieben, sonst wandert sie beim Verfolgen davon
+            if (t.x !== clampPrev.x || t.y !== clampPrev.y || t.z !== clampPrev.z) camera.position.add(clampPrev.sub(t).negate())
         }
         controls.addEventListener("change", clampTarget)
 
@@ -1197,7 +1267,9 @@ export default function LiveVerkehr3D(props: {
         // Vorzeichen der Drehrate ist für FLARM nicht dokumentiert: gegen die echte Kursänderung prüfen
         let signVotes = 0
         let turnSign = 1
+        let lastLive: Traffic | null = null
         const ingest = (data: Traffic, reset: boolean) => {
+            lastLive = data
             if (replayRef.current?.on) return
             const now = performance.now()
             if (reset) Array.from(tracks.values()).forEach(removeTrack)
@@ -1222,7 +1294,8 @@ export default function LiveVerkehr3D(props: {
                 if (isNewFix && prevFix && a.trackDeg != null && a.turnRate != null && Math.abs(a.turnRate) >= 0.7) {
                     const dtS = (Date.now() - age - prevFix.t) / 1000
                     const dH = wrapPi(a.trackDeg * D2R - prevFix.hdg) / D2R
-                    if (dtS > 2 && dtS < 9 && Math.abs(dH) > 12 && Math.abs(dH) < 150) {
+                    const pred = a.turnRate * ROT_TO_DEG_S * dtS
+                    if (dtS > 2 && dtS < 20 && Math.abs(pred) < 150 && Math.abs(dH) > 12 && Math.abs(dH) < 150) {
                         signVotes = clamp(signVotes + (Math.sign(dH) === Math.sign(a.turnRate) ? 1 : -1), -50, 50)
                         turnSign = signVotes <= -4 ? -1 : 1
                     }
@@ -1264,6 +1337,12 @@ export default function LiveVerkehr3D(props: {
         // ----- Thermik -----
         const thermals: Thermal[] = []
         let thermalSeq = 1
+        let simNowMs = Date.now()
+        // „aktiv“ = in den letzten 150 s Simulationszeit gekreist; im Zeitraffer mindestens drei Prüfintervalle
+        const activeWindow = () => {
+            const rp = replayRef.current
+            return rp?.on ? Math.max(150000, rp.speed * 300 * 3) : 150000
+        }
         const thermalGeo = keep(new T.CylinderGeometry(1, 1, 1, 32, 1, true))
         thermalGeo.translate(0, 0.5, 0)
         const PARTS = lowTier ? 24 : 60
@@ -1297,8 +1376,7 @@ export default function LiveVerkehr3D(props: {
             parts.frustumCulled = false
             parts.renderOrder = 5
             scene.add(parts)
-            const t = performance.now()
-            return { id: thermalSeq++, x, z, climb: 0, top: 0, last: t, born: t, members: new Set(), mesh, parts, label: null, labelText: "", fade: 0 }
+            return { id: thermalSeq++, x, z, climb: 0, top: 0, last: simNowMs, born: simNowMs, members: new Set(), mesh, parts, label: null, labelText: "", fade: 0 }
         }
         const removeThermal = (th: Thermal) => {
             scene.remove(th.mesh, th.parts)
@@ -1339,7 +1417,7 @@ export default function LiveVerkehr3D(props: {
                 for (const q of cs) { x += q.x; z += q.z; c += q.climb; agl = Math.max(agl, q.agl) }
                 found.push({ x: x / cs.length, z: z / cs.length, climb: c / cs.length, agl, id: tr.id })
             }
-            const t = performance.now()
+            const t = nowT
             for (const f of found) {
                 let th = thermals.find((h) => Math.hypot(h.x - f.x, h.z - f.z) < 0.7)
                 if (!th) {
@@ -1355,11 +1433,11 @@ export default function LiveVerkehr3D(props: {
                 th.members.add(f.id)
             }
             for (const th of thermals.slice()) {
-                if (t - th.last > 240000 && th.fade <= 0.01) removeThermal(th)
+                if (t - th.last > activeWindow() * 1.6 && th.fade <= 0.01) removeThermal(th)
             }
             let b: Thermal | null = null
             for (const th of thermals) {
-                if (t - th.last < 120000 && th.climb > 0.3 && (!b || th.climb > b.climb)) b = th
+                if (t - th.last < activeWindow() * 0.8 && th.climb > 0.3 && (!b || th.climb > b.climb)) b = th
             }
             setBest(b ? { id: b.id, climb: b.climb } : null)
         }
@@ -1368,11 +1446,12 @@ export default function LiveVerkehr3D(props: {
         const replayTracks = (T_ms: number, h: History) => {
             const from = Date.parse(h.from)
             const tRel = (T_ms - from) / 1000
+            const cutRel = (Date.now() - 24 * 3600 * 1000 - from) / 1000
             const now = performance.now()
             const seen = new Set<string>()
             for (const ht of h.tracks) {
                 const pts = ht.pts
-                if (!pts.length || tRel < pts[0][0] - 5 || tRel > pts[pts.length - 1][0] + 20) continue
+                if (!pts.length || tRel < pts[0][0] - 5 || tRel > pts[pts.length - 1][0] + 20 || tRel < cutRel) continue
                 let lo = 0, hi = pts.length - 1
                 while (hi - lo > 1) {
                     const mid = (lo + hi) >> 1
@@ -1416,7 +1495,7 @@ export default function LiveVerkehr3D(props: {
                 // Spur direkt aus dem Verlauf
                 tr.trailPts.length = 0
                 let first = lo
-                while (first > 0 && tRel - pts[first - 1][0] < REPLAY_TRAIL_S) first--
+                while (first > 0 && tRel - pts[first - 1][0] < REPLAY_TRAIL_S && pts[first - 1][0] >= cutRel) first--
                 const step = Math.max(1, Math.ceil((lo - first + 1) / (TRAIL_MAX - 4)))
                 for (let i = first; i <= lo; i += step) {
                     const q = pts[i]
@@ -1451,6 +1530,7 @@ export default function LiveVerkehr3D(props: {
             }
         }
         let replayWasOn = false
+        let lastClockPush = 0
 
         // ----- Hover / Tippen / Verfolgen -----
         const raycaster = new T.Raycaster()
@@ -1539,7 +1619,7 @@ export default function LiveVerkehr3D(props: {
         }
         const startTour = () => {
             const list: Array<{ kind: "ac" | "th"; id: string | number }> = []
-            const ths = thermals.filter((h) => performance.now() - h.last < 90000).sort((a, b) => b.climb - a.climb)
+            const ths = thermals.filter((h) => simNowMs - h.last < activeWindow() * 0.6).sort((a, b) => b.climb - a.climb)
             if (ths[0]) list.push({ kind: "th", id: ths[0].id })
             const acs = Array.from(tracks.values()).filter((t) => t.group.visible && t.cur.agl > 30)
             acs.sort((a, b) => (b.kind === "glider" ? 1 : 0) - (a.kind === "glider" ? 1 : 0) || Math.hypot(a.cur.x, a.cur.z) - Math.hypot(b.cur.x, b.cur.z))
@@ -1605,7 +1685,8 @@ export default function LiveVerkehr3D(props: {
             groundU.tint.value = toV(tintC)
             groundU.light.value = 0.9 + 0.1 * day
             const sl = Math.max(alt, 14 * D2R)
-            groundU.shadowOff.value.set(-dir.x / Math.tan(sl) / Math.max(0.2, Math.hypot(dir.x, dir.z)) * Math.hypot(dir.x, dir.z), -dir.z / Math.tan(sl) / Math.max(0.2, Math.hypot(dir.x, dir.z)) * Math.hypot(dir.x, dir.z))
+            const hlen = Math.max(1e-3, Math.hypot(dir.x, dir.z))
+            groundU.shadowOff.value.set(-(dir.x / hlen) / Math.tan(sl), -(dir.z / hlen) / Math.tan(sl))
         }
         updateSun(Date.now())
         let lastSun = 0
@@ -1645,8 +1726,8 @@ export default function LiveVerkehr3D(props: {
             const climb = tr.cur.climb
             const sub = subOf(a)
             const html =
-                "<div style=\"font-weight:700;font-size:14px;color:#1E3340\">" + titleOf(a) + "</div>" +
-                (sub ? "<div style=\"font-size:12px;color:#4D5D63;margin-top:1px\">" + sub + "</div>" : "") +
+                "<div style=\"font-weight:700;font-size:14px;color:#1E3340\">" + escapeHtml(titleOf(a)) + "</div>" +
+                (sub ? "<div style=\"font-size:12px;color:#4D5D63;margin-top:1px\">" + escapeHtml(sub) + "</div>" : "") +
                 "<div style=\"font-size:12px;color:#4D5D63;margin-top:6px;line-height:1.5\">" +
                 Math.round(tr.cur.agl) + " m über Grund<br/>" +
                 "<span style=\"color:" + (climb >= 0 ? "#2F7D4F" : "#1E78DC") + ";font-weight:600\">" +
@@ -1668,11 +1749,11 @@ export default function LiveVerkehr3D(props: {
             const daylight = sunInfo.alt > -4 * D2R
             const baseM = w?.cloudBaseM && w.cloudBaseM > 300 ? Math.min(w.cloudBaseM, 2600) : 1400
             const baseKm = (baseM / 1000) * ex()
-            const cover = w?.cloudLowPct != null ? clamp(w.cloudLowPct, 0, 100) : 25
+            const cover = w?.cloudLowPct != null ? clamp(w.cloudLowPct, 0, 100) : 0
             const ambient = daylight ? Math.round((cover / 100) * 14) : 0
             // Wolken über aktiver Thermik
             for (const th of thermals) {
-                const active = performance.now() - th.last < 150000
+                const active = simNowMs - th.last < activeWindow()
                 let c = cloudList.find((q) => q.tied === th.id)
                 if (active && !c && daylight) {
                     c = makeCloud(th.x, th.z, 1.6 + Math.min(1.2, th.climb * 0.35), baseKm, th.id)
@@ -1710,13 +1791,28 @@ export default function LiveVerkehr3D(props: {
                 Array.from(tracks.values()).forEach(removeTrack)
                 Array.from(thermals).forEach(removeThermal)
                 replayWasOn = true
+                lastClockPush = 0
             } else if (!rp?.on && replayWasOn) {
                 Array.from(tracks.values()).forEach(removeTrack)
                 Array.from(thermals).forEach(removeThermal)
                 replayWasOn = false
+                if (lastLive) ingest(lastLive, false)
             }
-            const h = engineRef.current?.history as History | null
-            const simMs = rp?.on ? rp.t : Date.now()
+            // Wiedergabeuhr läuft hier, damit sie mit der Ansicht pausiert
+            if (rp?.on && rp.playing) {
+                let t = replayTRef.current + dt * 1000 * rp.speed
+                if (t > rp.to) t = rp.from
+                replayTRef.current = t
+            }
+            if (rp?.on && now - lastClockPush > 250) {
+                lastClockPush = now
+                setReplayClockRef.current(replayTRef.current)
+            }
+            const h = historyRef.current
+            const simMs = rp?.on ? replayTRef.current : Date.now()
+            // Sprung im Zeitraffer (Schieberegler): alte Thermik verwerfen
+            if (rp?.on && (simMs < simNowMs - 30000 || simMs > simNowMs + 20 * 60000)) Array.from(thermals).forEach(removeThermal)
+            simNowMs = simMs
             if (rp?.on && h) replayTracks(simMs, h)
 
             // Sonne höchstens alle 20 s neu berechnen (im Zeitraffer laufend)
@@ -1738,7 +1834,11 @@ export default function LiveVerkehr3D(props: {
                 if (k >= 1) fly = null
             } else if ((camMode === "follow" || camMode === "tour") && (followId || tour)) {
                 let p: any = null
-                if (camMode === "follow" && followId) p = tracks.get(followId)?.group.position
+                if (camMode === "follow" && followId) {
+                    const ft = tracks.get(followId)
+                    if (ft && !ft.group.visible) goHome()
+                    else p = ft?.group.position
+                }
                 else if (tour) {
                     const shot = tour.list[tour.i]
                     if (shot?.kind === "ac") p = tracks.get(shot.id as string)?.group.position
@@ -1862,14 +1962,14 @@ export default function LiveVerkehr3D(props: {
                 tr.curtain.visible = tr.kind !== "jet"
             }
 
-            // Thermik prüfen (alle 2 s)
-            if (now - lastThermalCheck > 2000) {
+            // Thermik prüfen (alle 2 s, im Zeitraffer öfter)
+            if (now - lastThermalCheck > (rp?.on ? 300 : 2000)) {
                 lastThermalCheck = now
                 updateThermals(simMs, tracks.values())
             }
             for (const th of thermals) {
-                const age = performance.now() - th.last
-                const want = age < 150000 && th.climb >= 0.3 ? 1 : 0
+                const age = simNowMs - th.last
+                const want = age < activeWindow() && th.climb >= 0.3 ? 1 : 0
                 th.fade += (want - th.fade) * (1 - Math.exp(-dt * 1.5))
                 const hgt = Math.max(0.3, yOf(th.top + 150))
                 const rad = 0.22 + clamp(th.climb, 0, 4) * 0.03
@@ -1904,7 +2004,7 @@ export default function LiveVerkehr3D(props: {
 
             // Wolken
             if (cloudsOn) {
-                const w = engineRef.current?.weather as Weather | null
+                const w = weatherRef.current
                 if (now - lastCloudSync > 3000 || w !== lastWeather) {
                     lastCloudSync = now
                     lastWeather = w
@@ -1964,8 +2064,6 @@ export default function LiveVerkehr3D(props: {
 
         const engine: any = {
             ingest, start, goHome, followAircraft, startTour,
-            history: null as History | null,
-            weather: null as Weather | null,
             flyToThermal: (id: number) => {
                 const th = thermals.find((h) => h.id === id)
                 if (!th) return
@@ -2089,21 +2187,35 @@ export default function LiveVerkehr3D(props: {
     }, [url, pollSeconds, isStatic, maxAgl, lib])
 
     // ---------- Verlauf (Zeitraffer) und Wetter ----------
+    const historyRef = React.useRef<History | null>(null)
+    historyRef.current = history
+    const weatherRef = React.useRef<Weather | null>(null)
+    weatherRef.current = weather
+    const [session, setSession] = React.useState<{ start: number; end: number } | null>(null)
     React.useEffect(() => {
         if (isStatic || !historyUrl) return
         let cancelled = false
+        let loadedKey = ""
         const load = async () => {
             try {
-                const res = await fetch(historyUrl + "?minutes=1440", { headers: { Accept: "application/json" } })
+                const ri = await fetch(historyUrl + "/index", { headers: { Accept: "application/json" } })
+                if (!ri.ok) return
+                const idx = await ri.json()
+                const s = pickSession(idx && idx.minutes)
+                if (cancelled) return
+                if (!s) {
+                    setSession(null)
+                    return
+                }
+                const key = s.start + "-" + s.end
+                if (key === loadedKey) return
+                const res = await fetch(historyUrl + "?from=" + Math.floor(s.start / 1000) + "&to=" + Math.ceil(s.end / 1000), { headers: { Accept: "application/json" } })
                 if (!res.ok) return
-                const h = (await res.json()) as History
-                if (cancelled || !h || !Array.isArray(h.tracks)) return
-                // nur die letzten 24 h, wie von der OGN verlangt
-                const cut = Date.now() - 24 * 3600 * 1000
-                const from = Date.parse(h.from)
-                if (!(from > 0)) return
-                h.tracks = h.tracks.filter((t) => t.pts && t.pts.length > 1 && from + t.pts[t.pts.length - 1][0] * 1000 > cut && t.category !== "static")
+                const h = buildHistory(await res.json())
+                if (cancelled || !h) return
+                loadedKey = key
                 setHistory(h)
+                setSession(s)
             } catch (e) {}
         }
         load()
@@ -2119,7 +2231,7 @@ export default function LiveVerkehr3D(props: {
                 const res = await fetch(weatherUrl, { headers: { Accept: "application/json" } })
                 if (!res.ok) return
                 const w = (await res.json()) as Weather
-                if (!cancelled) setWeather(w)
+                if (!cancelled && w && typeof w === "object") setWeather(w)
             } catch (e) {}
         }
         load()
@@ -2127,46 +2239,13 @@ export default function LiveVerkehr3D(props: {
         return () => { cancelled = true; window.clearInterval(iv) }
     }, [weatherUrl, isStatic, cloudsOn])
 
-    React.useEffect(() => {
-        if (engineRef.current) engineRef.current.history = history
-    }, [history, lib])
-    React.useEffect(() => {
-        if (engineRef.current) engineRef.current.weather = weather
-    }, [weather, lib])
-
-    // Aktivitätsfenster im Verlauf: letzte zusammenhängende Flugphase, höchstens 4 h
-    const session = React.useMemo(() => {
-        if (!history) return null
-        const from = Date.parse(history.from)
-        const times: number[] = []
-        for (const t of history.tracks) {
-            if (!t.pts.length) continue
-            const airborne = t.pts.some((p) => p[3] - CENTER.elevM > 60)
-            if (!airborne) continue
-            times.push(from + t.pts[0][0] * 1000, from + t.pts[t.pts.length - 1][0] * 1000)
-        }
-        if (!times.length) return null
-        const spans = history.tracks
-            .filter((t) => t.pts.length > 1)
-            .map((t) => [from + t.pts[0][0] * 1000, from + t.pts[t.pts.length - 1][0] * 1000])
-            .sort((a, b) => a[0] - b[0])
-        let end = spans[spans.length - 1][1]
-        for (const s of spans) end = Math.max(end, s[1])
-        let start = end
-        for (let i = spans.length - 1; i >= 0; i--) {
-            if (spans[i][1] < start - 45 * 60 * 1000) break
-            start = Math.min(start, spans[i][0])
-        }
-        start = Math.max(start, end - 4 * 3600 * 1000)
-        if (end - start < 5 * 60 * 1000) return null
-        return { start, end }
-    }, [history])
-
     const startReplay = React.useCallback(() => {
         if (!session) return
         const dur = session.end - session.start
         const speed = clamp(Math.round(dur / 75000 / 10) * 10, 20, 240)
-        setReplay({ on: true, playing: true, t: session.start, from: session.start, to: session.end, speed })
+        replayTRef.current = session.start
+        setReplayClock(session.start)
+        setReplay({ on: true, playing: true, from: session.start, to: session.end, speed })
     }, [session])
     const stopReplay = React.useCallback(() => setReplay(null), [])
 
@@ -2180,27 +2259,6 @@ export default function LiveVerkehr3D(props: {
         }, 2500)
         return () => window.clearTimeout(id)
     }, [session, mode, count, replay, startReplay])
-
-    // Wiedergabeuhr
-    React.useEffect(() => {
-        if (!replay?.on || !replay.playing) return
-        let raf = 0
-        let last = performance.now()
-        const step = () => {
-            const now = performance.now()
-            const dt = now - last
-            last = now
-            setReplay((r) => {
-                if (!r || !r.on || !r.playing) return r
-                let t = r.t + dt * r.speed
-                if (t > r.to) t = r.from
-                return { ...r, t }
-            })
-            raf = requestAnimationFrame(step)
-        }
-        raf = requestAnimationFrame(step)
-        return () => cancelAnimationFrame(raf)
-    }, [replay?.on, replay?.playing])
 
     const font = "Inter, system-ui, -apple-system, sans-serif"
     const display = "Archivo, Inter, system-ui, sans-serif"
@@ -2279,7 +2337,7 @@ export default function LiveVerkehr3D(props: {
                     <div style={{ ...pill, padding: narrow ? "10px 12px" : "12px 16px", display: "flex", alignItems: "center", gap: 12, background: "rgba(234,243,253,0.95)" }}>
                         <div>
                             <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: COLORS.sky }}>Zeitraffer</div>
-                            <div style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 20 : 24, lineHeight: 1.15, fontVariantNumeric: "tabular-nums" }}>{hhmm(replay!.t)} Uhr</div>
+                            <div style={{ fontFamily: display, fontWeight: 700, fontSize: narrow ? 20 : 24, lineHeight: 1.15, fontVariantNumeric: "tabular-nums" }}>{hhmm(replayClock)} Uhr</div>
                             <div style={{ fontSize: 12, color: COLORS.ink2, marginTop: 2 }}>
                                 {hhmm(replay!.from) + " bis " + hhmm(replay!.to) + " Uhr, " + replay!.speed + "-fach"}
                             </div>
@@ -2309,6 +2367,11 @@ export default function LiveVerkehr3D(props: {
                             Übersicht
                         </button>
                     </div>
+                )}
+                {!inReplay && session && !empty && mode === "live" && (
+                    <button style={{ ...btn, padding: "8px 12px", fontSize: 12 }} onClick={startReplay}>
+                        ▶ Zeitraffer der letzten Flüge
+                    </button>
                 )}
                 {touring && !follow && (
                     <div style={{ ...pill, padding: "7px 11px", fontSize: 12, color: COLORS.ink2 }}>Kamerafahrt · Zum Stoppen ziehen oder tippen</div>
@@ -2340,77 +2403,93 @@ export default function LiveVerkehr3D(props: {
                 </div>
             )}
 
-            {inReplay && (
-                <div style={{ ...pill, position: "absolute", left: "50%", transform: "translateX(-50%)", bottom: narrow ? 52 : 18, zIndex: 3, padding: "8px 10px", display: "flex", alignItems: "center", gap: 10, width: narrow ? "calc(100% - 24px)" : "min(560px, calc(100% - 420px))", minWidth: narrow ? 0 : 340, boxSizing: "border-box" }}>
-                    <button style={{ ...btn, boxShadow: "none", background: "#EEF3F6", padding: "6px 10px" }} onClick={() => setReplay((r) => (r ? { ...r, playing: !r.playing } : r))} aria-label={replay!.playing ? "Pause" : "Abspielen"}>
-                        {replay!.playing ? "❚❚" : "▶"}
-                    </button>
-                    <input
-                        type="range"
-                        min={replay!.from}
-                        max={replay!.to}
-                        step={1000}
-                        value={replay!.t}
-                        onChange={(e) => {
-                            const v = Number((e.target as HTMLInputElement).value)
-                            setReplay((r) => (r ? { ...r, t: v } : r))
-                        }}
-                        style={{ flex: 1, accentColor: COLORS.sky, minWidth: 0 }}
-                        aria-label="Zeitpunkt im Zeitraffer"
-                    />
-                    <button style={{ ...btn, boxShadow: "none", background: "#E8F4EC", color: COLORS.green, padding: "6px 10px", whiteSpace: "nowrap" }} onClick={stopReplay}>
-                        ● Live
-                    </button>
-                </div>
-            )}
-
-            {!inReplay && session && !empty && mode === "live" && (
-                <button style={{ ...btn, position: "absolute", right: narrow ? 10 : 18, top: narrow ? 12 : 18, zIndex: 2, padding: "8px 12px", fontSize: 12 }} onClick={startReplay}>
-                    Zeitraffer
-                </button>
-            )}
-
             {wheelHint && (
                 <div style={{ ...pill, position: "absolute", left: "50%", top: "50%", transform: "translate(-50%,-50%)", padding: "10px 14px", fontSize: 13, zIndex: 4, pointerEvents: "none" }}>
                     Zum Zoomen Strg (Mac: ⌘) gedrückt halten und scrollen
                 </div>
             )}
-            {!narrow && !inReplay && (
-                <div style={{ ...pill, position: "absolute", left: 18, bottom: 18, padding: "10px 14px", display: "flex", gap: 14, alignItems: "center", fontSize: 12, color: COLORS.ink2, zIndex: 2 }}>
-                    {[
-                        ["Segelflug", COLORS.glider],
-                        ["Motor/Schlepp", COLORS.motor],
-                        ["Andere", COLORS.other],
-                    ].map(([l, c]) => (
-                        <span key={l} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={{ width: 9, height: 9, borderRadius: 99, background: c }} />
-                            {l}
-                        </span>
-                    ))}
-                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span style={{ width: 26, height: 4, borderRadius: 4, background: "linear-gradient(90deg,#1E78DC,#A6B1B6,#2F7D4F)" }} />
-                        Spur: Sinken / Steigen
-                    </span>
-                </div>
-            )}
-            <div style={{ ...pill, position: "absolute", right: narrow ? 10 : 18, bottom: narrow ? 10 : 18, padding: "7px 11px", fontSize: narrow ? 11 : 12, color: COLORS.ink2, zIndex: 2, maxWidth: narrow ? "calc(100% - 20px)" : 460, textAlign: "right", lineHeight: 1.4 }}>
-                Daten:{" "}
-                <a href="https://www.glidernet.org" target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
-                    Open Glider Network
-                </a>{" "}
-                (ODbL)
-                {credit && (
-                    <>
-                        {" · Luftbild: "}
-                        {IMAGERY_CREDIT_URL ? (
-                            <a href={IMAGERY_CREDIT_URL} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
-                                {credit}
-                            </a>
-                        ) : (
-                            credit
-                        )}
-                    </>
+
+            {/* Unten: Zeitraffer-Leiste, Legende und Quellen in einem Block, damit nichts überlappt */}
+            <div style={{ position: "absolute", left: narrow ? 10 : 18, right: narrow ? 10 : 18, bottom: narrow ? 10 : 18, zIndex: 3, display: "flex", flexDirection: "column", gap: 8, pointerEvents: "none" }}>
+                {inReplay && (
+                    <div style={{ ...pill, pointerEvents: "auto", alignSelf: "center", width: "100%", maxWidth: 560, boxSizing: "border-box", padding: "8px 10px", display: "flex", alignItems: "center", gap: 10 }}>
+                        <button style={{ ...btn, boxShadow: "none", background: "#EEF3F6", padding: "6px 10px" }} onClick={() => setReplay((r) => (r ? { ...r, playing: !r.playing } : r))} aria-label={replay!.playing ? "Pause" : "Abspielen"}>
+                            {replay!.playing ? "❚❚" : "▶"}
+                        </button>
+                        <input
+                            type="range"
+                            min={replay!.from}
+                            max={replay!.to}
+                            step={1000}
+                            value={clamp(replayClock, replay!.from, replay!.to)}
+                            onChange={(e) => {
+                                const v = Number((e.target as HTMLInputElement).value)
+                                replayTRef.current = v
+                                setReplayClock(v)
+                            }}
+                            style={{ flex: 1, accentColor: COLORS.sky, minWidth: 0 }}
+                            aria-label="Zeitpunkt im Zeitraffer"
+                            aria-valuetext={hhmm(replayClock) + " Uhr"}
+                        />
+                        <button style={{ ...btn, boxShadow: "none", background: "#E8F4EC", color: COLORS.green, padding: "6px 10px", whiteSpace: "nowrap" }} onClick={stopReplay}>
+                            ● Live
+                        </button>
+                    </div>
                 )}
+                <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 10 }}>
+                    {!narrow && !inReplay ? (
+                        <div style={{ ...pill, pointerEvents: "auto", padding: "10px 14px", display: "flex", gap: 14, alignItems: "center", fontSize: 12, color: COLORS.ink2, flex: "none" }}>
+                            {[
+                                ["Segelflug", COLORS.glider],
+                                ["Motor/Schlepp", COLORS.motor],
+                                ["Andere", COLORS.other],
+                            ].map(([l, c]) => (
+                                <span key={l} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                    <span style={{ width: 9, height: 9, borderRadius: 99, background: c }} />
+                                    {l}
+                                </span>
+                            ))}
+                            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <span style={{ width: 26, height: 4, borderRadius: 4, background: "linear-gradient(90deg,#1E78DC,#A6B1B6,#2F7D4F)" }} />
+                                Spur: Sinken / Steigen
+                            </span>
+                        </div>
+                    ) : (
+                        <span />
+                    )}
+                    <div style={{ ...pill, pointerEvents: "auto", padding: "7px 11px", fontSize: narrow ? 11 : 12, color: COLORS.ink2, maxWidth: narrow ? "100%" : 440, textAlign: "right", lineHeight: 1.4, marginLeft: "auto" }}>
+                        Daten:{" "}
+                        <a href="https://www.glidernet.org" target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
+                            Open Glider Network
+                        </a>{" "}
+                        (ODbL)
+                        {(credit || (weather && cloudsOn)) && narrow && !creditsOpen && (
+                            <>
+                                {" · "}
+                                <button onClick={() => setCreditsOpen(true)} style={{ border: "none", background: "none", padding: 0, font: "inherit", color: COLORS.sky, textDecoration: "underline", cursor: "pointer" }}>
+                                    weitere Quellen
+                                </button>
+                            </>
+                        )}
+                        {(!narrow || creditsOpen) && weather && cloudsOn && (
+                            <>
+                                {" · Wetter: "}
+                                <a href="https://open-meteo.com" target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
+                                    Open-Meteo.com
+                                </a>
+                            </>
+                        )}
+                        {(!narrow || creditsOpen) && credit && (
+                            <>
+                                {" · Luftbild: " + credit + ", "}
+                                <a href={IMAGERY_CREDIT_2_URL} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
+                                    {IMAGERY_CREDIT_2}
+                                </a>
+                                {" (CC BY 4.0), bearbeitet"}
+                            </>
+                        )}
+                    </div>
+                </div>
             </div>
         </div>
     )
