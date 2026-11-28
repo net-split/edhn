@@ -22,7 +22,7 @@ function resolveUrl(raw: string) {
 // Demo: entspricht der Simulation in „Live-Verkehr 3D“ (5 Segelflugzeuge, Schlepp, Motorsegler)
 const DEMO_COUNT = 7
 
-type State = { kind: "loading" } | { kind: "count"; n: number; demo: boolean } | { kind: "offline" }
+type State = { kind: "loading" } | { kind: "count"; n: number; demo: boolean }
 
 /**
  * @framerSupportedLayoutWidth auto
