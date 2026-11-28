@@ -1911,7 +1911,7 @@ export default function LiveVerkehr3D(props: {
             const s = curSph()
             if (shot.kind === "field") {
                 // Platzrunde um den Flugplatz, nah genug für Pisten, Hallen und Windsack
-                flyTo(() => FIELD_TARGET, new T.Spherical(tour.i === 0 ? 1.6 : 2.1, 0.92, s.theta + 0.7), 3600)
+                flyTo(() => FIELD_TARGET, new T.Spherical(tour.i === 0 ? 2.2 : 2.6, 0.95, s.theta), 4200)
             } else if (shot.kind === "ac") {
                 const tr = tracks.get(shot.id as string)
                 if (!tr) return nextTourShot()
@@ -2235,10 +2235,16 @@ export default function LiveVerkehr3D(props: {
                     camera.position.add(d)
                 }
             }
-            if (camMode === "tour" && tour && !fly && now - tour.t0 > (tour.list[tour.i]?.kind === "field" ? 16000 : 13000)) nextTourShot()
+            // Über dem Platz langsam weiter heranschweben statt drehen
+            if (camMode === "tour" && tour && !fly && tour.list[tour.i]?.kind === "field") {
+                const off = camera.position.clone().sub(controls.target)
+                if (off.length() > 1.25) camera.position.copy(controls.target).add(off.multiplyScalar(1 - dt * 0.035))
+            }
+            if (camMode === "tour" && tour && !fly && now - tour.t0 > (tour.list[tour.i]?.kind === "field" ? 14000 : 11000)) nextTourShot()
             if (camMode === "overview" && !fly && !topOn && o.autoRotate && !o.isCanvas && !reducedMotion && now - lastInteract > 18000) startTour()
             if (camMode === "tour" && !o.autoRotate) stopTour()
-            controls.autoRotate = o.autoRotate && !o.isCanvas && !reducedMotion && !fly && camMode !== "follow"
+            // Keine Dauerdrehung: Die Kamera steht ruhig und zoomt ab und zu auf den Platz (siehe Kamerafahrt)
+            controls.autoRotate = false
             controls.minPolarAngle = topOn || fly ? 0.06 : 0.12
             controls.autoRotateSpeed = camMode === "tour" ? 0.9 : 0.3
             controls.update(dt)
