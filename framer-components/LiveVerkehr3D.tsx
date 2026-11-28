@@ -61,6 +61,19 @@ const RUNWAYS = [
 ]
 // Windsack am Nordrand der Asphaltpiste, östlich der Schwelle 19 (Lage nach Vorgabe des Vereins)
 const WINDSOCK = { x: 0.0, z: -0.165 }
+// Orte zur Orientierung (Koordinaten: OpenStreetMap/Nominatim, 28.11.2026). tier 1 = Städte, 2 = Kleinstädte, 3 = Dörfer
+const PLACES: Array<[string, number, number, number]> = [
+    ["Kiel", 54.3227, 10.1356, 1], ["Neumünster", 54.0703, 9.9884, 1], ["Rendsburg", 54.3003, 9.665, 1],
+    ["Itzehoe", 53.9194, 9.5172, 1], ["Bad Segeberg", 53.9369, 10.3045, 1], ["Plön", 54.1581, 10.4177, 1],
+    ["Bad Bramstedt", 53.9167, 9.8833, 2], ["Nortorf", 54.1685, 9.856, 2], ["Bordesholm", 54.1762, 10.0221, 2],
+    ["Kaltenkirchen", 53.8372, 9.9615, 2], ["Preetz", 54.2359, 10.2818, 2], ["Hohenwestedt", 54.0898, 9.6514, 2],
+    ["Kellinghusen", 53.9495, 9.7189, 2], ["Wahlstedt", 53.9529, 10.2121, 2], ["Henstedt-Ulzburg", 53.7927, 9.9808, 2],
+    ["Aukrug", 54.0842, 9.7883, 3], ["Boostedt", 54.0077, 10.0287, 3], ["Wankendorf", 54.1127, 10.205, 3],
+    ["Trappenkamp", 54.039, 10.217, 3], ["Großenaspe", 53.9738, 9.9688, 3], ["Flintbek", 54.2432, 10.0633, 3],
+    ["Bornhöved", 54.0699, 10.2271, 3], ["Brokstedt", 53.9901, 9.822, 3], ["Arpsdorf", 54.0394, 9.8586, 3],
+    ["Wasbek", 54.074, 9.8986, 3], ["Ehndorf", 54.0533, 9.8939, 3], ["Padenstedt", 54.0488, 9.9173, 3],
+    ["Tasdorf", 54.0956, 10.0313, 3], ["Westensee", 54.2757, 9.9021, 3],
+]
 const COMPASS8 = ["nördlich", "nordöstlich", "östlich", "südöstlich", "südlich", "südwestlich", "westlich", "nordwestlich"]
 const LABEL_FAR = 35
 const TOUR_KEY = "edhn3d.kamerafahrt"
@@ -1232,10 +1245,30 @@ export default function LiveVerkehr3D(props: {
         labels.push(nLabel)
         const fieldLabel = textSprite("EDHN", { size: 36, color: "#1E3340", weight: 700, bg: "rgba(255,255,255,0.92)" })
         fieldLabel.position.set(0, 0.55, 0)
-        fieldLabel.userData.base = 1.1
+        fieldLabel.userData.base = 1.7
         fieldLabel.center.set(0.5, 0)
         scene.add(fieldLabel)
         labels.push(fieldLabel)
+
+        // Ortsnamen: beim Herauszoomen Städte, näher dran auch Dörfer
+        const placeLabels: any[] = []
+        for (const [name, lat, lon, tier] of PLACES) {
+            const p = toXZ(lat, lon)
+            const km = Math.hypot(p.x, p.z)
+            const sp = textSprite(name, { size: tier === 1 ? 38 : tier === 2 ? 32 : 28, color: "#1E3340", weight: tier === 1 ? 700 : 600, bg: "rgba(255,255,255,0.8)" })
+            sp.material.depthTest = true
+            sp.material.opacity = 0
+            sp.renderOrder = 7
+            sp.center.set(0.5, 0)
+            sp.position.set(p.x, 0.03, p.z)
+            sp.userData.base = tier === 1 ? 1.75 : tier === 2 ? 1.4 : 1.2
+            // sichtbar zwischen min und max Kameraabstand
+            sp.userData.min = tier === 1 ? 9 : tier === 2 ? 6 : km < 8 ? 2.2 : 3.5
+            sp.userData.max = tier === 1 ? 999 : tier === 2 ? 220 : km < 8 ? 18 : 55
+            sp.visible = false
+            scene.add(sp)
+            placeLabels.push(sp)
+        }
         const pin = new T.Mesh(keep(new T.CylinderGeometry(0.012, 0.012, 0.55, 6)), keep(new T.MeshBasicMaterial({ color: 0x1e3340, transparent: true, opacity: 0.55 })))
         pin.position.y = 0.275
         scene.add(pin)
@@ -2257,6 +2290,17 @@ export default function LiveVerkehr3D(props: {
             const nearK = clamp((camDist - 1.5) / 28, 0, 1)
             const modelScale = clamp(camDist * (0.11 + (0.024 - 0.11) * Math.sqrt(nearK)), 0.04, 2)
             const haloOp = clamp((camDist - 6) / 18, 0, 1) * 0.6
+            for (const sp of placeLabels) {
+                const want = camDist >= sp.userData.min && camDist <= sp.userData.max ? 1 : 0
+                const op = sp.material.opacity + (want - sp.material.opacity) * (1 - Math.exp(-dt * 4))
+                sp.material.opacity = op
+                sp.visible = op > 0.02
+                if (sp.visible) {
+                    const d = camera.position.distanceTo(sp.position)
+                    const s = clamp(d * 0.022, 0.06, 4) * sp.userData.base
+                    sp.scale.set(s * sp.userData.aspect * 0.6, s * 0.6, 1)
+                }
+            }
             for (const sp of labels) {
                 const d = camera.position.distanceTo(sp.getWorldPosition(tmpV))
                 const s = clamp(d * 0.024, 0.08, 4.5) * (sp.userData.base || 1)
@@ -3312,7 +3356,10 @@ export default function LiveVerkehr3D(props: {
                                 <a href={IMAGERY_CREDIT_2_URL} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
                                     {IMAGERY_CREDIT_2}
                                 </a>
-                                {" (CC BY 4.0), bearbeitet"}
+                                {" (CC BY 4.0), bearbeitet · Orte: © "}
+                                <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" style={{ color: COLORS.sky, textDecoration: "underline" }}>
+                                    OpenStreetMap
+                                </a>
                             </>
                         )}
                     </div>
