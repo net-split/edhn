@@ -1,6 +1,7 @@
 name = "edhn-live"
 main = "src/worker.js"
-compatibility_date = "2026-11-01"
+compatibility_date = "2026-11-28"
+preview_urls = false
 
 [vars]
 CENTER_LAT = "54.0787"
