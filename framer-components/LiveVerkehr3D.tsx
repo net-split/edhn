@@ -59,7 +59,8 @@ const RUNWAYS = [
     { a: "08", b: "26", hdg: 80, lenKm: 0.6, cx: 0.076, cz: -0.083 },
     { a: "01", b: "19", hdg: 9, lenKm: 0.485, cx: -0.15, cz: 0 },
 ]
-const WINDSOCK = { x: 0, z: 0.25 }
+// Windsack am Nordrand der Asphaltpiste, östlich der Schwelle 19 (Lage nach Vorgabe des Vereins)
+const WINDSOCK = { x: 0.0, z: -0.165 }
 const COMPASS8 = ["nördlich", "nordöstlich", "östlich", "südöstlich", "südlich", "südwestlich", "westlich", "nordwestlich"]
 const LABEL_FAR = 35
 const TOUR_KEY = "edhn3d.kamerafahrt"
@@ -2270,7 +2271,7 @@ export default function LiveVerkehr3D(props: {
                 const ms = Math.max(0, wx!.windMs as number)
                 const toward = ((wx!.windDirDeg as number) + 180) * D2R
                 const tS = now / 1000
-                sock.scale.setScalar(modelScale * 0.9)
+                sock.scale.setScalar(modelScale * 0.6)
                 sock.userData.yaw.rotation.y = Math.PI / 2 - toward + Math.sin(tS * 2.3) * 0.05 * clamp(ms / 4, 0.3, 1.5)
                 const droopDeg = ms < 2 ? 72 - 20 * ms : Math.max(0, 32 - (ms - 2) * 8)
                 sock.userData.droop.rotation.z = -droopDeg * D2R + Math.sin(tS * 3.1) * 0.03
