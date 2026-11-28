@@ -174,7 +174,8 @@ function siblingUrl(trafficUrl: string, name: string) {
 }
 const fmt1 = (n: number) => n.toLocaleString("de-DE", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
-const hhmm = (ms: number) => new Date(ms).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })
+// Uhrzeiten immer in deutscher Ortszeit, egal wo der Besucher ist
+const hhmm = (ms: number) => new Date(ms).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" })
 // Abstand und Richtung vom Platz, z. B. „6,2 km nordwestlich von EDHN“
 function whereFromField(x: number, z: number) {
     const d = Math.hypot(x, z)
@@ -2588,7 +2589,7 @@ export default function LiveVerkehr3D(props: {
             setCount(air.filter((a) => aglOf(a) <= lim).length)
             setHighCount(air.filter((a) => aglOf(a) > lim).length)
             const d = new Date(data.updated)
-            setUpdated(isNaN(d.getTime()) ? "" : d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
+            setUpdated(isNaN(d.getTime()) ? "" : d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Europe/Berlin" }))
         }
         let lastAttempt = 0
         const tick = async () => {
