@@ -187,7 +187,8 @@ async function collectMinute(scheduledTimeMs, cfg, env, deps) {
     if (category === "static") continue;
     const fixes = d.fixes.filter((f) => f.ts / 1e3 - minuteS > -60 && f.ts / 1e3 - minuteS < 120).sort((x, y) => x.ts - y.ts).map((f) => [Math.round(f.ts / 1e3) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
     if (!fixes.length) continue;
-    if (d.fixes.some((f) => f.altM - elev > 60 || (f.speedKmh ?? 0) > 40)) air++;
+    const maxAgl = +cfg.HISTORY_AIR_MAX_AGL;
+    if (d.fixes.some((f) => f.altM - elev < maxAgl && (f.altM - elev > 60 || (f.speedKmh ?? 0) > 40))) air++;
     aircraft.push({
       i: await deps.anonId(key, minuteS * 1e3),
       c: category,
@@ -287,7 +288,8 @@ var DEFAULTS = {
   ALLOWED_ORIGINS: "https://edhn.de,https://www.edhn.de,*.framer.app,*.framer.website,*.framercanvas.com,*.framer.com",
   ID_SALT: "edhn-live",
   HISTORY_READ_MS: "50000",
-  HISTORY_SAMPLE_S: "5"
+  HISTORY_SAMPLE_S: "5",
+  HISTORY_AIR_MAX_AGL: "3000"
 };
 var SOURCE = "Open Glider Network (ODbL)";
 var DDB_URL = "https://ddb.glidernet.org/download/?j=1&t=1&device_id=";

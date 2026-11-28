@@ -29,6 +29,7 @@ const DEFAULTS = {
   ID_SALT: "edhn-live",
   HISTORY_READ_MS: "50000",
   HISTORY_SAMPLE_S: "5",
+  HISTORY_AIR_MAX_AGL: "3000",
 };
 
 const SOURCE = "Open Glider Network (ODbL)";

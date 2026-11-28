@@ -134,7 +134,9 @@ export async function collectMinute(scheduledTimeMs, cfg, env, deps) {
       .sort((x, y) => x.ts - y.ts)
       .map((f) => [Math.round(f.ts / 1000) - minuteS, Math.round(f.lat * 1e5), Math.round(f.lon * 1e5), f.altM]);
     if (!fixes.length) continue;
-    if (d.fixes.some((f) => f.altM - elev > 60 || (f.speedKmh ?? 0) > 40)) air++;
+    // „in der Luft“ für die Zeitraffer-Auswahl: nur Verkehr unter HISTORY_AIR_MAX_AGL (Verkehrsflugzeuge zählen nicht)
+    const maxAgl = +cfg.HISTORY_AIR_MAX_AGL;
+    if (d.fixes.some((f) => f.altM - elev < maxAgl && (f.altM - elev > 60 || (f.speedKmh ?? 0) > 40))) air++;
     aircraft.push({
       i: await deps.anonId(key, minuteS * 1000),
       c: category,
