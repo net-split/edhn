@@ -3,5 +3,5 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node test/parse.test.mjs", "deploy": "wrangler deploy" }
+  "scripts": { "test": "sh test/run-all.sh", "deploy": "wrangler deploy" }
 }

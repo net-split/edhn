@@ -33,3 +33,11 @@ npx wrangler deploy      # Deployment per CLI (alternativ dist/worker-single.js 
 ## Später sinnvoll
 - Eigene Adresse, z. B. `live.edhn.de`, über Cloudflare „Custom Domains“, sobald edhn.de bei Cloudflare liegt oder ein CNAME gesetzt werden kann.
 - Cloudflare-Konto auf ein Vereinskonto übertragen.
+
+## Zeitraffer-Verlauf (seit Dezember 2026)
+- Cron jede Minute (`[triggers] crons = ["* * * * *"]`): liest ca. 50 s den OGN-Strom, speichert pro Flugzeug höchstens alle 5 s eine Position.
+- Speicher: Cloudflare D1, Datenbank `edhn-live-history`, Bindung `DB`, Tabelle `minutes(ts, data)`, eine Zeile pro Minute. Alles älter als 24 h wird bei jedem Lauf gelöscht.
+- Endpunkte: `/history` (Zeitraffer), `/weather` (Open-Meteo, für die Wolken). Format: siehe `docs/CONTRACT.md`.
+- Einrichtung: `npx wrangler d1 create edhn-live-history`, die ausgegebene `database_id` in `wrangler.toml` eintragen, dann `npx wrangler deploy`.
+- Free-Plan-Grenzen: D1 ca. 2.900 geschriebene Zeilen pro Tag (Limit 100.000), Cron 10 ms CPU pro Lauf. Lasttest: 6.300 Zeilen in ca. 7 ms (`node test/bench.mjs`). Falls im Dashboard `exceededCpu` auftaucht, `HISTORY_READ_MS` senken (z. B. 30000).
+- Tests: `npm test`.

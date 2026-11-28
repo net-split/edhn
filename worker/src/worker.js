@@ -6,10 +6,13 @@
 //  - Privatsphäre-Wünsche aus der OGN-Gerätedatenbank (DDB) werden befolgt:
 //    tracked=N -> Flugzeug erscheint nie; identified=N -> keine Kennung/kein Typ.
 //  - Stealth- und No-Track-Bit im Funksignal -> Flugzeug erscheint nie.
-//  - Nichts wird gespeichert, was älter als wenige Minuten ist (Cache max. 5 min).
+//  - Live-Cache max. 5 min. Der Verlauf für den Zeitraffer (D1) hält höchstens 24 h
+//    und wird bei jedem Cron-Lauf bereinigt (siehe history.js).
 
 import { connect } from "cloudflare:sockets";
 import { parseBeacon } from "./parse.js";
+import { collectMinute, historyResponse } from "./history.js";
+import { getWeather, WEATHER_SOURCE } from "./weather.js";
 
 const DEFAULTS = {
   CENTER_LAT: "54.0787",
@@ -24,6 +27,8 @@ const DEFAULTS = {
   APRS_PORT: "14580",
   ALLOWED_ORIGINS: "https://edhn.de,https://www.edhn.de,*.framer.app,*.framer.website,*.framercanvas.com,*.framer.com",
   ID_SALT: "edhn-live",
+  HISTORY_READ_MS: "50000",
+  HISTORY_SAMPLE_S: "5",
 };
 
 const SOURCE = "Open Glider Network (ODbL)";
@@ -47,10 +52,42 @@ export default {
         return json({ error: "OGN gerade nicht erreichbar", detail: String(err).slice(0, 200), aircraft: [], source: SOURCE }, cors, 503);
       }
     }
+    if (url.pathname === "/history") {
+      try {
+        const cache = caches.default;
+        const minute = Math.floor(Date.now() / 60000);
+        const key = new Request(`https://history-cache.edhn.invalid/${minute}?${url.searchParams}`);
+        const hit = await cache.match(key);
+        let out = hit ? { status: 200, body: await hit.json() } : await historyResponse(url, cfg, env);
+        if (!hit && out.status === 200) {
+          ctx.waitUntil(cache.put(key, new Response(JSON.stringify(out.body), { headers: { "cache-control": "max-age=90" } })));
+        }
+        return json(out.body, cors, out.status, 60);
+      } catch (err) {
+        return json({ error: "Verlauf gerade nicht verfügbar", detail: String(err).slice(0, 200), tracks: [] }, cors, 503);
+      }
+    }
+    if (url.pathname === "/weather") {
+      try {
+        return json(await getWeather(cfg), cors, 200, 600);
+      } catch (err) {
+        return json({ error: "Wetter gerade nicht verfügbar", source: WEATHER_SOURCE }, cors, 503);
+      }
+    }
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response("EDHN Live-Verkehr. Daten: Open Glider Network (ODbL). Endpunkt: /traffic", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
+      return new Response("EDHN Live-Verkehr. Daten: Open Glider Network (ODbL). Endpunkte: /traffic, /history, /weather", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
     }
     return new Response("Not found", { status: 404, headers: cors });
+  },
+
+  // Jede Minute: Verlauf für den Zeitraffer sammeln (nur mit D1-Bindung DB)
+  async scheduled(event, env, ctx) {
+    const cfg = { ...DEFAULTS, ...env };
+    ctx.waitUntil(
+      collectMinute(event.scheduledTime || Date.now(), cfg, env, { lookupDdb, anonId, categoryFromType, clean })
+        .then((r) => console.log("history", JSON.stringify(r)))
+        .catch((err) => console.log("history failed", String(err)))
+    );
   },
 };
 
@@ -231,9 +268,9 @@ function corsHeaders(request, cfg) {
   return h;
 }
 
-function json(body, cors, status = 200) {
+function json(body, cors, status = 200, maxAge = 5) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=5" },
+    headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": `public, max-age=${maxAge}` },
   });
 }

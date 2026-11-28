@@ -1,0 +1,10 @@
+import assert from "node:assert/strict";
+import { toWeather, weatherUrl } from "../src/weather.js";
+const w = toWeather({ current: { time: "2026-11-28T14:00", temperature_2m: 8.4, dew_point_2m: 3.1, cloud_cover: 60, cloud_cover_low: 45, wind_speed_10m: 4.2, wind_direction_10m: 250, is_day: 1 } });
+assert.equal(w.cloudBaseM, 660);
+assert.equal(w.cloudLowPct, 45);
+assert.equal(w.windDirDeg, 250);
+assert.equal(w.isDay, true);
+assert.equal(toWeather({}).cloudBaseM, null);
+assert.match(weatherUrl({ CENTER_LAT: "54.0787", CENTER_LON: "9.9405" }), /latitude=54\.0787&longitude=9\.9405/);
+console.log("Wetter-Test bestanden");
