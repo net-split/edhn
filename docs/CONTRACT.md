@@ -64,3 +64,41 @@ Nur verfügbar, wenn der Worker eine D1-Bindung `DB` hat (sonst 404, die Website
 
 - Quelle Open-Meteo (CC BY 4.0), Abruf über den Worker, 15 min gecacht. Die Website nutzt es nur für Wolkenmenge, Wolkenbasis und Windrichtung der Wolken.
 - `cloudBaseM`: Faustformel 125 m je Grad Spread (Temperatur minus Taupunkt), über Grund.
+
+## Tagesbilanz für die Startseite: `GET {WORKER_URL}/stats`
+
+Nur mit D1-Bindung `DB` (sonst 404). Erkannt vom minütlichen Cron: Übergang Boden/Luft im Umkreis von 3 km um EDHN.
+Zählt nur Luftfahrzeuge, deren FLARM- oder OGN-Signal empfangen wird.
+
+```json
+{
+  "day": "2026-11-28",
+  "updated": 1795878900,
+  "takeoffs": 14,
+  "landings": 12,
+  "airborne": 3,
+  "events": [
+    { "t": 1795878000, "type": "takeoff", "reg": "D-1621", "model": "ASK 21", "category": "glider", "club": true, "inferred": false },
+    { "t": 1795877400, "type": "landing", "reg": null, "model": null, "category": "towplane", "club": false, "inferred": true }
+  ],
+  "club": [
+    { "reg": "D-1621", "model": "ASK 21", "airborne": true, "aglM": 820, "lastSeen": 1795878890, "flightsToday": 3 }
+  ],
+  "records": {
+    "maxAgl": { "aglM": 1650, "reg": "D-2833", "model": "LS-4", "t": 1795874000 },
+    "longestFlight": { "minutes": 95, "reg": null, "model": null, "category": "glider", "t": 1795876000 }
+  },
+  "source": "Open Glider Network (ODbL)"
+}
+```
+
+- `day`: lokaler Kalendertag in Europe/Berlin. `takeoffs`, `landings`, `events`, `records`, `club[].flightsToday` beziehen sich auf diesen Tag.
+- `airborne`: Luftfahrzeuge in der Luft unter 3.000 m über Grund im 40-km-Umkreis, Stand letzte Cron-Minute.
+- `events`: neueste zuerst, höchstens 20. `type`: `takeoff` oder `landing` (nur am Platz). `inferred: true` = aus Verschwinden bzw. Auftauchen niedrig am Platz geschlossen.
+- `club`: Vereinsflugzeuge (Liste `CLUB_FLEET` im Worker), die heute empfangen wurden. Nur wenn sie in der OGN-Datenbank identifizierbar sind.
+- `reg`/`model` nur bei identifizierten Geräten (DDB `identified` nicht `N`), sonst `null`. Privatsphäre wie bei `/traffic`.
+- `records`: Werte des Tages oder `null`. Nichts wird länger als 24 h gespeichert.
+- Cachebar 30 bis 60 s.
+
+### Vereinsflotte (Stand Seite /flotte, 28.11.2026)
+D-EIBK Piper PA-28-161 Warrior · D-ELTX Tecnam P2008 JC MkII · D-EOJT Cessna C150 · D-KSHN SF25C Turbo-Falke · D-1621 ASK 21 · D-8322 DG 505 · D-2833 LS-4 · D-9491 ASW-17 · D-8847 Club Astir 3b · D-4196 Astir CS · F-HGBZ Pipistrel Velis Electro
