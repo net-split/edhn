@@ -1316,18 +1316,19 @@ export default function LiveVerkehr3D(props: {
         controls.screenSpacePanning = false
         controls.touches = { ONE: T.TOUCH.ROTATE, TWO: T.TOUCH.DOLLY_PAN }
         canvas.style.touchAction = "pan-y"
-        const HOME_TARGET = new T.Vector3(0, 0.8, 1.5)
+        const HOME_TARGET = new T.Vector3(0, 0.5, 0.8)
+        const FIELD_TARGET = new T.Vector3(RUNWAYS[0].cx, 0.05, RUNWAYS[0].cz)
         controls.target.copy(HOME_TARGET)
         let userMoved = false
         let lastInteract = performance.now()
         type CamMode = "overview" | "follow" | "tour"
         let camMode: CamMode = "overview"
         let followId: string | null = null
-        let tour: { list: Array<{ kind: "ac" | "th"; id: string | number }>; i: number; t0: number } | null = null
+        let tour: { list: Array<{ kind: "ac" | "th" | "field"; id: string | number }>; i: number; t0: number } | null = null
         let fly: { t0: number; dur: number; fromT: any; fromS: any; toT: () => any; toS: any } | null = null
         const homeSph = () => {
             const aspect = camera.aspect || 1.6
-            const radius = aspect >= 1.2 ? 64 : aspect >= 0.9 ? 74 : 92
+            const radius = aspect >= 1.2 ? 36 : aspect >= 0.9 ? 43 : 54
             return new T.Spherical(radius, 52 * D2R, 16 * D2R)
         }
         const placeHome = () => {
@@ -1908,7 +1909,10 @@ export default function LiveVerkehr3D(props: {
             tour.t0 = performance.now()
             const shot = tour.list[tour.i]
             const s = curSph()
-            if (shot.kind === "ac") {
+            if (shot.kind === "field") {
+                // Platzrunde um den Flugplatz, nah genug für Pisten, Hallen und Windsack
+                flyTo(() => FIELD_TARGET, new T.Spherical(tour.i === 0 ? 1.6 : 2.1, 0.92, s.theta + 0.7), 3600)
+            } else if (shot.kind === "ac") {
                 const tr = tracks.get(shot.id as string)
                 if (!tr) return nextTourShot()
                 flyTo(() => tr.group.position, new T.Spherical(2.2 + (tour.i % 2) * 1.4, 1.05 + (tour.i % 3) * 0.1, s.theta + 0.6), 3400)
@@ -1920,13 +1924,14 @@ export default function LiveVerkehr3D(props: {
             }
         }
         const startTour = () => {
-            const list: Array<{ kind: "ac" | "th"; id: string | number }> = []
+            // Immer mit dem Flugplatz beginnen und enden, dazwischen Thermik und Flugzeuge
+            const list: Array<{ kind: "ac" | "th" | "field"; id: string | number }> = [{ kind: "field", id: "edhn" }]
             const ths = thermals.filter((h) => simNowMs - h.last < activeWindow() * 0.6).sort((a, b) => b.climb - a.climb)
             if (ths[0]) list.push({ kind: "th", id: ths[0].id })
             const acs = Array.from(tracks.values()).filter((t) => t.group.visible && t.cur.agl > 30)
             acs.sort((a, b) => (b.kind === "glider" ? 1 : 0) - (a.kind === "glider" ? 1 : 0) || Math.hypot(a.cur.x, a.cur.z) - Math.hypot(b.cur.x, b.cur.z))
-            for (const t of acs.slice(0, 3)) list.push({ kind: "ac", id: t.id })
-            if (!list.length) return
+            for (const t of acs.slice(0, 2)) list.push({ kind: "ac", id: t.id })
+            if (list.length > 1) list.push({ kind: "field", id: "edhn" })
             camMode = "tour"
             tour = { list, i: -1, t0: 0 }
             setTouring(true)
@@ -2230,8 +2235,8 @@ export default function LiveVerkehr3D(props: {
                     camera.position.add(d)
                 }
             }
-            if (camMode === "tour" && tour && !fly && now - tour.t0 > 13000) nextTourShot()
-            if (camMode === "overview" && !fly && !topOn && o.autoRotate && !o.isCanvas && !reducedMotion && !rp?.on && now - lastInteract > 25000 && tracks.size > 0) startTour()
+            if (camMode === "tour" && tour && !fly && now - tour.t0 > (tour.list[tour.i]?.kind === "field" ? 16000 : 13000)) nextTourShot()
+            if (camMode === "overview" && !fly && !topOn && o.autoRotate && !o.isCanvas && !reducedMotion && now - lastInteract > 18000) startTour()
             if (camMode === "tour" && !o.autoRotate) stopTour()
             controls.autoRotate = o.autoRotate && !o.isCanvas && !reducedMotion && !fly && camMode !== "follow"
             controls.minPolarAngle = topOn || fly ? 0.06 : 0.12
