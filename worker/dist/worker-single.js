@@ -770,7 +770,7 @@ async function readAprs(cfg) {
   }
   return out;
 }
-var DDB_INDEX = () => new Request("https://ddb-cache.edhn.invalid/index-v2");
+var DDB_INDEX = () => new Request("https://ddb-cache.edhn.invalid/index-v3");
 var DDB_FOUND_TTL_MS = DDB_TTL_S * 1e3;
 var DDB_NOTFOUND_TTL_MS = 3600 * 1e3;
 var DDB_MAX_CHUNKS = 3;

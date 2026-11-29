@@ -236,7 +236,7 @@ async function readAprs(cfg) {
 // Lauf konstant (Free-Plan: 50 Subrequests). Fehlgeschlagene Abfragen werden nicht gemerkt;
 // Geräte ohne bekannten DDB-Status fehlen im Ergebnis und werden von den Aufrufern verworfen.
 
-const DDB_INDEX = () => new Request("https://ddb-cache.edhn.invalid/index-v2");
+const DDB_INDEX = () => new Request("https://ddb-cache.edhn.invalid/index-v3");
 const DDB_FOUND_TTL_MS = DDB_TTL_S * 1000;
 const DDB_NOTFOUND_TTL_MS = 3600 * 1000;
 const DDB_MAX_CHUNKS = 3;
