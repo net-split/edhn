@@ -275,10 +275,17 @@ async function lookupDdb(beacons, cache) {
       continue; // Status bleibt unbekannt
     }
     const found = new Map(devices.map((d) => [`${d.device_type}${String(d.device_id).toUpperCase()}`, d]));
+    // Viele FLARM-Geräte senden ihre ICAO-Adresse, sind in der DDB aber als „F“ eingetragen (und umgekehrt):
+    // erst exakter Typ, dann nur die Adresse
+    const byAddr = new Map();
+    for (const d of devices) {
+      const id = String(d.device_id).toUpperCase();
+      if (!byAddr.has(id)) byAddr.set(id, d);
+    }
     for (const addr of chunk) {
       const b = missing.get(addr);
       const k = `${b.ddbType}${b.address}`;
-      const d = found.get(k);
+      const d = found.get(k) || byAddr.get(String(b.address).toUpperCase());
       const e = d
         ? { tracked: d.tracked, identified: d.identified, registration: d.registration, cn: d.cn, aircraft_model: d.aircraft_model, aircraft_type: d.aircraft_type }
         : null;

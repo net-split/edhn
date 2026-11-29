@@ -9,9 +9,11 @@ export const LINES = [
  // Empfänger -> ignorieren
  "Neumuenst>OGNSDR,TCPIP*,qAC,GLIDERN2:/{T}h5404.72NI00956.43E&/A=000072",
 ];
+let override = null;
+export function setLines(lines) { override = lines; }
 export function connect() {
   const now = new Date(); const t = [now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()].map(n=>String(n).padStart(2,"0")).join("");
-  const data = LINES.map(l=>l.replace("{T}", t)).join("\r\n") + "\r\n";
+  const data = (override || LINES).map(l=>l.replace("{T}", t)).join("\r\n") + "\r\n";
   let sent = false;
   return {
     writable: new WritableStream({ write(c){ globalThis.__login = new TextDecoder().decode(c); } }),
