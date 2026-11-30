@@ -3,7 +3,7 @@
 Liefert den aktuellen Flugverkehr im Umkreis von 40 km um den Flugplatz Neumünster (EDHN) aus dem Open Glider Network als JSON für die Website.
 
 - Live: https://edhn-live.mail-272.workers.dev/traffic
-- Cloudflare-Konto: Konto von Leon (Zugangsdaten nicht im Repo), Worker „edhn-live“
+- Cloudflare-Konto: Konto des Website-Betreuers (Zugangsdaten nicht im Repo), Worker „edhn-live“
 - Datenformat: siehe CONTRACT.md
 
 ## So funktioniert es

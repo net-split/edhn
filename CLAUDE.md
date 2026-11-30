@@ -1,9 +1,10 @@
 # EDHN-Website (Flugsport-Club Neumünster e.V.)
 
-Die ausführliche Übergabe (HANDOVER.md) liegt nicht im öffentlichen Repo. Kurzregeln:
-- **Framer:** Projekt `LawbBHPc7J7Rgn9rVDal`, Branch `main`. Nichts veröffentlichen, keine Branches anlegen.
+Arbeitsregeln für dieses Repo. Das Repo ist öffentlich: keine Zugangsdaten, Konto-IDs, E-Mail-Adressen oder internen Notizen einchecken.
+
+- **Framer:** Projekt `LawbBHPc7J7Rgn9rVDal`, Branch `main`. Änderungen direkt veröffentlichen (die Seite hat noch keine eigene Domain). Keine Branches anlegen.
 - **Worker:** Cloudflare Worker `edhn-live` nur nach Rücksprache deployen.
-- **Fragen an Leon:** immer mit vorausgefüllten Antwortmöglichkeiten (Auswahlfenster). Vor ausführlichen Antworten kurz nachfragen.
+- **Rückfragen:** immer mit vorausgefüllten Antwortmöglichkeiten (Auswahlfenster). Vor ausführlichen Antworten kurz nachfragen.
 - **Sprache:** Deutsch, Du-Form, keine Gedankenstriche (—), typografische Anführungszeichen „so“, keine KI-Floskeln.
 - **Fakten:** keine erfundenen Fakten; Fehlendes als „[Angabe folgt: …]“.
 - **Design:** hell (Creme/Weiß), Himmelblau als Hauptfarbe, Wiesengrün als Akzent, keine großen dunklen Flächen.
