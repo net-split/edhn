@@ -1,0 +1,7 @@
+{
+  "name": "edhn-ogn-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "sh test/run-all.sh", "deploy": "wrangler deploy" }
+}

@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+playground/dist/
+playground/shots/
+*.log
+.dev.vars
+assets/imagery/
+edhn-live-backup.bundle

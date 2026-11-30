@@ -1,0 +1,20 @@
+name = "edhn-live"
+main = "src/worker.js"
+compatibility_date = "2026-11-28"
+preview_urls = false
+
+[vars]
+CENTER_LAT = "54.0787"
+CENTER_LON = "9.9405"
+ELEV_M = "22"
+RADIUS_KM = "40"
+ALLOWED_ORIGINS = "https://edhn.de,https://www.edhn.de,*.framer.app,*.framer.website,*.framercanvas.com,*.framer.com"
+
+# Verlauf für den Zeitraffer: jede Minute ca. 50 s mitlesen, max. 24 h in D1
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "edhn-live-history"
+database_id = "c3a39e9f-df67-4567-9db9-1ab26174c73c"
